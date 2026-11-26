@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""futaba2b_aimg.py  ─  あいもげ（二次元裏@αimg・nijiurachan.net）対応
+
+あいもげは公開APIを持つ（https://api.nijiurachan.net・JSON・スレの ID は UUID）。
+2BP の画面（カタログ・スレ・自動更新・NG・引用・保存…）は、ふたばの
+「板の URL」「res/{No}.htm」「/src/・/thumb/ の画像」「スレの htm」を前提に
+作られている。あいもげの板も、2BP の中ではこれと同じ形に置き換えて扱う。
+
+  板の URL     https://nijiurachan.net/b/{slug}/futaba.htm
+               （base_url は https://nijiurachan.net/b/{slug}/）
+  スレの URL   https://nijiurachan.net/b/{slug}/res/{No}.htm
+               No はスレ本文（OP）の通し番号（postSequenceNo）。
+               本当のスレの ID（UUID）は、この No から引く表を持つ
+  画像の URL   https://nijiurachan.net/b/{slug}/src/{…}   ← 本画像
+               https://nijiurachan.net/b/{slug}/thumb/{…} ← サムネ
+               本当の置き場（storage.nijiurachan.net）へは real_image_url で戻す
+  スレの htm   API の JSON から、ふたばの htm と同じ形のものを作って
+               キャッシュに置き、ふたばと同じ読み方（_parse_thread）で読む
+
+通信は FutabaFetcher のセッションを使う。読むだけの API は認証が要らない。
+"""
+
+from __future__ import annotations
+
+import datetime
+import html as _html
+import json
+import re
+import threading
+import time
+import urllib.parse
+from email.utils import format_datetime, parsedate_to_datetime
+from pathlib import Path
+from typing import Optional
+
+HOST     = "nijiurachan.net"
+SITE     = "https://nijiurachan.net"
+API      = "https://api.nijiurachan.net"
+# 動かして確かめた API の版。latest が切り替わっても形が変わらないよう固定して送る
+API_VER  = "2026-11-21"
+STORAGE_HOST = "storage.nijiurachan.net"
+
+# スレの No → UUID の表（あいもげのスレを No で開き直すため）
+IDS_FILE    = Path("data/aimg_ids.json")
+# 板の一覧（GET /boards の控え。起動時はこれを使い、無ければ下の既定）
+BOARDS_FILE = Path("data/aimg_boards.json")
+GROUP_NAME  = "あいもげ"
+
+# 控えが無い時の板（2026-11-27 の GET /boards で defaultVisible の板）
+DEFAULT_BOARDS = [
+    ("aimg", "二次元裏"), ("ai2", "二次元AI裏"), ("news", "ニュー速"),
+    ("long", "まったり"), ("dark", "ダーク"), ("keii", "敬意"),
+    ("tough", "TOUGH"), ("touhou", "東方裏"), ("live", "実況"),
+    ("cat", "ねこ"), ("bl", "二次元腐"), ("operations", "運営"),
+]
+
+# サムネを出す大きさ（ふたばと同じ。スレ本文は 250、レスは 125 に収める）
+_OP_THUMB_MAX  = 250
+_RES_THUMB_MAX = 125
+
+_JST = datetime.timezone(datetime.timedelta(hours=9))
+_WEEK = "月火水木金土日"
+
+_BASE_RE = re.compile(r"^https?://(?:www\.)?nijiurachan\.net/b/([A-Za-z0-9_-]+)/")
+_IMG_RE  = re.compile(r"^https?://(?:www\.)?nijiurachan\.net/b/([A-Za-z0-9_-]+)/(src|thumb)/(.+)$")
+_RES_RE  = re.compile(r"/res/(\d+)\.htm")
+_WEB_THREAD_RE = re.compile(
+    r"^https?://(?:www\.)?nijiurachan\.net/b/([A-Za-z0-9_-]+)/thread/([0-9a-fA-F-]{36})")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# URL
+# ══════════════════════════════════════════════════════════════════════════════
+
+def is_aimg_url(url: str) -> bool:
+    """あいもげの板・スレ・画像の URL（2BP の中での形）か"""
+    return bool(url) and bool(_BASE_RE.match(url))
+
+
+def is_aimg_board(board) -> bool:
+    return board is not None and is_aimg_url(getattr(board, "url", "") or "")
+
+
+def slug_of(url: str) -> str:
+    m = _BASE_RE.match(url or "")
+    return m.group(1) if m else ""
+
+
+def board_url(slug: str) -> str:
+    return f"{SITE}/b/{slug}/futaba.htm"
+
+
+def base_url(slug: str) -> str:
+    return f"{SITE}/b/{slug}/"
+
+
+def thread_url(slug: str, no: int) -> str:
+    return f"{SITE}/b/{slug}/res/{int(no)}.htm"
+
+
+def web_thread_url(url: str) -> str:
+    """2BP の中のスレの URL を、あいもげのサイトで開ける URL にする。
+    UUID が分からない時は板の URL を返す。"""
+    slug = slug_of(url)
+    if not slug:
+        return url
+    m = _RES_RE.search(url)
+    uid = lookup_uuid(slug, int(m.group(1))) if m else ""
+    return f"{SITE}/b/{slug}/thread/{uid}" if uid else f"{SITE}/b/{slug}"
+
+
+def parse_web_thread_url(url: str) -> tuple:
+    """あいもげのサイトのスレの URL → (slug, uuid)。違えば ("", "")"""
+    m = _WEB_THREAD_RE.match(url or "")
+    return (m.group(1), m.group(2).lower()) if m else ("", "")
+
+
+def to_virtual_image(real: str, slug: str, kind: str) -> str:
+    """storage の本当の URL → 2BP の中の形（kind は "src" か "thumb"）。
+
+    storage.nijiurachan.net/{slug}/attachments/… は src/…、/thumbnails/… は
+    thumb/… にする。この形でない置き場は src/_/{ホスト}/{パス} と書いて戻せるようにする。"""
+    if not real:
+        return ""
+    p = urllib.parse.urlparse(real)
+    sub = "attachments" if kind == "src" else "thumbnails"
+    pre = f"/{slug}/{sub}/"
+    if p.hostname == STORAGE_HOST and p.path.startswith(pre):
+        rest = p.path[len(pre):]
+    else:
+        rest = f"_/{p.hostname or ''}{p.path}"
+    if p.query:
+        rest += "?" + p.query
+    return f"{SITE}/b/{slug}/{kind}/{rest}"
+
+
+def real_image_url(url: str) -> str:
+    """2BP の中の画像の URL → 本当の置き場の URL。あいもげの画像でなければそのまま"""
+    m = _IMG_RE.match(url or "")
+    if not m:
+        return url
+    slug, kind, rest = m.group(1), m.group(2), m.group(3)
+    if rest.startswith("_/"):
+        return "https://" + rest[2:]
+    sub = "attachments" if kind == "src" else "thumbnails"
+    return f"https://{STORAGE_HOST}/{slug}/{sub}/{rest}"
+
+
+def is_aimg_image(url: str) -> bool:
+    return bool(_IMG_RE.match(url or ""))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# スレの No → UUID の表
+# ══════════════════════════════════════════════════════════════════════════════
+
+_ids_lock = threading.Lock()
+_ids: Optional[dict] = None          # {slug: {"No": "uuid"}}
+_IDS_MAX_PER_BOARD = 40000
+
+
+def _ids_load() -> dict:
+    global _ids
+    if _ids is None:
+        try:
+            _ids = json.loads(IDS_FILE.read_text(encoding="utf-8"))
+            if not isinstance(_ids, dict):
+                _ids = {}
+        except Exception:
+            _ids = {}
+    return _ids
+
+
+def remember_ids(slug: str, pairs) -> None:
+    """(No, uuid) の組を覚える。新しい物があった時だけ書き出す。"""
+    if not slug:
+        return
+    changed = False
+    with _ids_lock:
+        d = _ids_load().setdefault(slug, {})
+        for no, uid in pairs:
+            if not no or not uid:
+                continue
+            k = str(int(no))
+            if d.get(k) != uid:
+                d.pop(k, None)      # 入れ直して新しい側（後ろ）へ回す
+                d[k] = uid
+                changed = True
+        if len(d) > _IDS_MAX_PER_BOARD:
+            for k in list(d.keys())[:len(d) - _IDS_MAX_PER_BOARD]:
+                del d[k]
+        if changed:
+            try:
+                IDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                tmp = IDS_FILE.with_name(IDS_FILE.name + ".tmp")
+                tmp.write_text(json.dumps(_ids, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(IDS_FILE)
+            except Exception as e:
+                print(f"[AIMG] スレの表を書けません: {e}")
+
+
+def lookup_uuid(slug: str, no: int) -> str:
+    with _ids_lock:
+        return (_ids_load().get(slug) or {}).get(str(int(no)), "")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 板の一覧
+# ══════════════════════════════════════════════════════════════════════════════
+
+def board_list() -> list:
+    """[(slug, 板名)]。控え（GET /boards）があればそれ、無ければ既定。
+    R18 や非表示の板も、控えにあれば並べる（defaultVisible の物を先に）。"""
+    try:
+        data = json.loads(BOARDS_FILE.read_text(encoding="utf-8"))
+        boards = data.get("boards") or []
+        vis = [b for b in boards if (b.get("presentation") or {}).get("defaultVisible", True)]
+        out = [(b["slug"], b.get("boardName") or b["slug"]) for b in vis
+               if b.get("slug") and not str(b["slug"]).startswith("test")]
+        if out:
+            # API は名前の順。よく使う板（既定の並び）を先にする
+            order = {s: i for i, (s, _n) in enumerate(DEFAULT_BOARDS)}
+            out.sort(key=lambda sn: order.get(sn[0], len(order)))
+            return out
+    except Exception:
+        pass
+    return list(DEFAULT_BOARDS)
+
+
+def refresh_board_list(session) -> bool:
+    """GET /boards を取って控えを更新する（次の起動から使う）。"""
+    try:
+        r = session.get(f"{API}/boards", headers=api_headers(), timeout=15)
+        if not r.ok:
+            return False
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("boards"):
+            return False
+        BOARDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        BOARDS_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return True
+    except Exception as e:
+        print(f"[AIMG] 板の一覧を取れません: {e}")
+        return False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 通信
+# ══════════════════════════════════════════════════════════════════════════════
+
+def api_headers(slug: str = "") -> dict:
+    h = {
+        "X-Api-Version": API_VER,
+        "Accept": "application/json",
+        # ふたば向けのナビゲーション用ヘッダは送らない
+        "Upgrade-Insecure-Requests": None,
+        "Referer": None,
+    }
+    if slug:
+        h["X-Board-Key"] = slug
+    return h
+
+
+def _err_text(r) -> str:
+    """API のエラー応答 → '404 Not Found' のような文字（先頭は必ず状態番号）"""
+    msg = ""
+    try:
+        e = (r.json() or {}).get("error") or {}
+        msg = e.get("message") or e.get("code") or ""
+    except Exception:
+        pass
+    return f"{r.status_code} {r.reason or ''}".strip() + (f" ({msg})" if msg else "")
+
+
+def _get_json(session, path: str, slug: str, timeout: float, params=None):
+    """GET して (JSON, 応答, エラー文字)。502/503/504 は少し待って2回まで取り直す（GET だけ）"""
+    url = API + path
+    r = None
+    for wait in (0.0, 1.0, 2.0):
+        if wait:
+            time.sleep(wait)
+        r = session.get(url, headers=api_headers(slug), params=params, timeout=timeout)
+        if r.status_code not in (502, 503, 504):
+            break
+        print(f"[AIMG] {r.status_code} → 取り直す  {url}")
+    if not r.ok:
+        return None, r, _err_text(r)
+    try:
+        return r.json(), r, ""
+    except Exception as e:
+        return None, r, f"応答を読めません: {e}"
+
+
+def _server_now(r) -> float:
+    try:
+        return parsedate_to_datetime(r.headers.get("Date", "")).timestamp()
+    except Exception:
+        return time.time()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 時刻
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _parse_iso(s: str) -> Optional[datetime.datetime]:
+    if not s:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def futaba_datetime(iso: str) -> str:
+    """'2026-11-26T20:11:46.563Z' → '26/11/27(金)05:11:46'（日本時間・ふたばの書き方）"""
+    d = _parse_iso(iso)
+    if d is None:
+        return ""
+    d = d.astimezone(_JST)
+    return f"{d:%y/%m/%d}({_WEEK[d.weekday()]}){d:%H:%M:%S}"
+
+
+def _expiry_text(iso: str, now: float) -> str:
+    d = _parse_iso(iso)
+    if d is None:
+        return ""
+    j = d.astimezone(_JST)
+    if d.timestamp() - now > 20 * 3600:
+        return f"{j:%m/%d %H:%M}頃消えます"
+    return f"{j:%H:%M}頃消えます"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 本文
+# ══════════════════════════════════════════════════════════════════════════════
+
+# 本文の飾り（capabilities の pua-styled-body-v1）。私用領域の文字で
+#   U+E000 U+E1xx …… U+E001 U+E1xx
+# と囲む（ダイスの結果など）。ふたばの赤字と同じ見え方にする。
+# <font color="#ff0000"> にすると「削除されたレス」と読まれるので <s>（描画は赤字）にする。
+_PUA_OPEN  = ""
+_PUA_CLOSE = ""
+
+
+def _pua_html(escaped: str) -> str:
+    out = []
+    i = 0
+    n = len(escaped)
+    depth = 0
+    while i < n:
+        c = escaped[i]
+        if c in (_PUA_OPEN, _PUA_CLOSE):
+            # 飾りの種類（U+E1xx）は今は見分けず、どれも赤字にする
+            if i + 1 < n and "" <= escaped[i + 1] <= "":
+                i += 1
+            if c == _PUA_OPEN:
+                out.append("<s>")
+                depth += 1
+            elif depth:
+                out.append("</s>")
+                depth -= 1
+        elif "" <= c <= "":
+            pass                       # 知らない飾りの文字は出さない
+        else:
+            out.append(c)
+        i += 1
+    out.append("</s>" * depth)
+    return "".join(out)
+
+
+def body_to_blockquote(body: str, extra_lines=()) -> str:
+    """本文（素の文字）→ ふたばの htm と同じ形の <blockquote>…</blockquote>。
+    「>」で始まる行は引用の色（<font color="#789922">）にする。"""
+    lines = (body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines += [l for l in extra_lines if l]
+    parts = []
+    for ln in lines:
+        e = _pua_html(_html.escape(ln, quote=False))
+        if ln.startswith(">"):
+            parts.append(f'<font color="#789922">{e}</font>')
+        else:
+            parts.append(e)
+    return "<blockquote>" + "<br>".join(parts) + "</blockquote>"
+
+
+def _extra_lines(post: dict) -> list:
+    """2枚目からの添付・アンケートなど、ふたばの形に無い物を本文の後ろへ足す行"""
+    out = []
+    atts = [a for a in (post.get("attachments") or []) if a]
+    for i, a in enumerate(atts[1:], start=2):
+        if a.get("originalUrl"):
+            out.append(f"[添付{i}] {a['originalUrl']}")
+    poll = post.get("poll")
+    if isinstance(poll, dict) and poll.get("options"):
+        out.append("【クイズ】" if poll.get("isQuiz") else "【アンケート】")
+        for i, o in enumerate(poll["options"], start=1):
+            out.append(f"　{i}. {o.get('label', '')}")
+    return out
+
+
+def _fit(w, h, box: int) -> tuple:
+    try:
+        w = int(w or 0); h = int(h or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    if w <= 0 or h <= 0:
+        return box, box
+    s = min(1.0, box / max(w, h))
+    return max(1, round(w * s)), max(1, round(h * s))
+
+
+def _first_attachment(post: dict) -> Optional[dict]:
+    atts = [a for a in (post.get("attachments") or []) if a]
+    if atts:
+        return atts[0]
+    a = post.get("attachment")
+    return a if isinstance(a, dict) else None
+
+
+def _media_html(post: dict, slug: str, box: int) -> str:
+    a = _first_attachment(post)
+    if not a or not a.get("originalUrl"):
+        return ""
+    src = to_virtual_image(a["originalUrl"], slug, "src")
+    th  = to_virtual_image(a.get("thumbnailUrl") or a["originalUrl"], slug, "thumb")
+    name = src.rsplit("/", 1)[-1].split("?", 1)[0]
+    w, h = _fit(a.get("width"), a.get("height"), box)
+    se = _html.escape(src); te = _html.escape(th)
+    return (f'<a href="{se}" target="_blank">{_html.escape(name)}</a><br>'
+            f'<a href="{se}" target="_blank"><img src="{te}" border="0" align="left" '
+            f'width="{w}" height="{h}" hspace="20" alt="" loading="lazy"></a>')
+
+
+def _info_html(post: dict, no: int, show_id: bool) -> str:
+    """日時・ID・No.・そうだね（ふたばの cnw / cno / sod と同じ形）"""
+    dt = futaba_datetime(post.get("createdAt", ""))
+    did = post.get("displayId")
+    if did and (show_id or post.get("displayIdSource")):
+        dt += f" ID:{did}"
+    dt_e = _html.escape(dt)
+    if post.get("sage"):
+        dt_e = f'<a href="mailto:sage">{dt_e}</a>'
+    sd = int(post.get("sodaneCount") or 0)
+    sod = f"そうだねx{sd}" if sd > 0 else "+"
+    owner = ' <span class="aimg-owner">[スレ主]</span>' if post.get("showThreadOwner") else ""
+    return (f'<input type="checkbox" name="{no}" value="delete" id="delcheck{no}">'
+            f'<span class="cnw">{dt_e}</span>{owner}<span class="cno">No.{no}</span> '
+            f'<a class="sod" id="sd{no}" href="javascript:void(0)">{sod}</a>')
+
+
+def _post_no(post: dict) -> int:
+    try:
+        return int(post.get("postSequenceNo") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def res_table_html(post: dict, slug: str, show_id: bool,
+                   deleted_reason: str = "") -> str:
+    """レス1件 → ふたばの返信と同じ形の <table>（1行で書く。古い控えから拾い直せるように）"""
+    no = _post_no(post)
+    seq = int(post.get("seq") or 0)
+    bq = body_to_blockquote(post.get("body", ""), _extra_lines(post))
+    if deleted_reason:
+        bq = bq.replace("<blockquote>",
+                        f'<blockquote><font color="#ff0000">{_html.escape(deleted_reason)}</font><br>', 1)
+    return (f'<table border="0" class="aimg-res" data-seq="{seq}" data-pid="{post.get("id", "")}">'
+            f'<tr><td class="rts">…</td><td class="rtd">'
+            f'<span class="rsc">{seq}</span> {_info_html(post, no, show_id)}<br>'
+            f'{_media_html(post, slug, _RES_THUMB_MAX)}{bq}</td></tr></table>\n')
+
+
+_ROW_RE = re.compile(r'<table border="0" class="aimg-res" data-seq="(\d+)"[^\n]*</table>')
+
+
+def build_thread_html(data: dict, board, no: int, now: float,
+                      old_html: str = "") -> str:
+    """GET /thread の JSON → ふたばのスレの htm と同じ形の文字。
+
+    old_html（前回作った物）にあって今回の一覧から消えたレスは、
+    「削除されました」を付けて残す（ふたばで削除されたレスと同じ見え方）。"""
+    slug = slug_of(board.base_url)
+    posts = [p for p in (data.get("posts") or []) if isinstance(p, dict)]
+    posts.sort(key=lambda p: int(p.get("seq") or 0))
+    op = next((p for p in posts if int(p.get("seq") or 0) == 0), posts[0] if posts else {})
+    show_id = bool(data.get("forceDisplayId"))
+    exp = data.get("expiresAt")
+    out = [
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">",
+        f"<title>{_html.escape(board.name or slug)}</title>",
+    ]
+    # 残り時間が短い（1時間未満か、寿命の1割未満）スレは、ふたばと同じ
+    # 「消えます」を赤くする JS を入れる（2BP はこれで落ちかけと見る）
+    if exp and not data.get("isPermanent"):
+        _e = _parse_iso(exp); _c = _parse_iso(data.get("createdAt", ""))
+        if _e is not None:
+            left = _e.timestamp() - now
+            life = (_e - _c).total_seconds() if _c is not None else 0
+            if left < 3600 or (life > 0 and left < life * 0.1):
+                out.append('<script>if(document.getElementById("contdisp")!=null)'
+                           '{document.getElementById("contdisp").style.color="#ff0000"};</script>')
+    out.append("</head><body>")
+    out.append(f'<div class="thre" data-res="{no}" data-tid="{data.get("id", "")}">')
+    out.append(_media_html(op, slug, _OP_THUMB_MAX))
+    out.append(_info_html(op, no, show_id))
+    out.append(body_to_blockquote(op.get("body", ""), _extra_lines(op)))
+    if exp and not data.get("isPermanent"):
+        out.append(f'<span class="cntd" id="contdisp">{_html.escape(_expiry_text(exp, now))}</span>')
+    if data.get("closedAt"):
+        out.append('<span class="maxres">このスレは閉じられました</span>')
+    out.append("\n")
+    # 今回の一覧に無い（消えた）レスは、前回の控えから拾って削除扱いで残す
+    old_rows = {}
+    if old_html:
+        for m in _ROW_RE.finditer(old_html):
+            old_rows[int(m.group(1))] = m.group(0)
+    cur = {int(p.get("seq") or 0): p for p in posts}
+    seqs = sorted(set(cur) | set(old_rows))
+    for seq in seqs:
+        if seq == 0:
+            continue
+        p = cur.get(seq)
+        if p is not None:
+            out.append(res_table_html(p, slug, show_id))
+        else:
+            row = old_rows[seq]
+            if "削除されました" not in row:
+                row = row.replace("<blockquote>",
+                                  '<blockquote><font color="#ff0000">削除されました</font><br>', 1)
+            out.append(row + "\n")
+    out.append("</div>")
+    # 返信フォーム（2BP はここから「レスに画像を付けられるか」「添付の上限」を読む）
+    out.append('<form id="fm" action="#">')
+    out.append('<input type="hidden" name="MAX_FILE_SIZE" value="20971520">')
+    if data.get("allowImageReplies", True):
+        out.append('<input type="file" name="upfile">')
+    out.append("</form></body></html>\n")
+    return "".join(out)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# カタログ
+# ══════════════════════════════════════════════════════════════════════════════
+
+_SORTS = {0: "bump", 1: "new", 2: "old", 3: "replies", 4: "replies",
+          6: "momentum", 8: "soudane"}
+
+
+def fetch_catalog(fetcher, board, sort: int = 0):
+    """あいもげのカタログ → [CatalogEntry]。失敗したら None（fetcher.last_fetch_error に理由）"""
+    from futaba2b_models import CatalogEntry
+    slug = slug_of(board.base_url)
+    params = {"sort": _SORTS.get(sort, "bump")}
+    try:
+        data, r, err = _get_json(fetcher.session, f"/catalog/{slug}", slug,
+                                 fetcher.timeout, params=params)
+    except Exception as e:
+        fetcher.last_fetch_error = f"接続エラー: {e}"
+        print(f"[AIMG] カタログを取れません [{slug}]: {e}")
+        return None
+    if data is None:
+        fetcher.last_fetch_error = err
+        print(f"[AIMG] カタログを取れません [{slug}]: {err}")
+        return None
+    fetcher.last_fetch_error = ""
+    now = _server_now(r)
+    entries = []
+    pairs = []
+    for t in data.get("threads") or []:
+        op = t.get("opPost") or {}
+        no = _post_no(op)
+        if not no or not t.get("id"):
+            continue
+        pairs.append((no, t["id"]))
+        a = _first_attachment(op)
+        thumb = to_virtual_image((a or {}).get("thumbnailUrl") or "", slug, "thumb") if a else ""
+        text = op.get("body", "") or ""
+        text = re.sub(r"[-]", "", text)
+        first = next((l.strip() for l in text.splitlines() if l.strip()), "")
+        is_red = False
+        exp = _parse_iso(t.get("expiresAt", ""))
+        if exp is not None and not t.get("isPermanent"):
+            _c = _parse_iso(t.get("createdAt", ""))
+            left = exp.timestamp() - now
+            life = (exp - _c).total_seconds() if _c is not None else 0
+            is_red = left < 3600 or (life > 0 and left < life * 0.1)
+        entries.append(CatalogEntry(
+            no=no, thumb_url=thumb, res_count=int(t.get("replyCount") or 0),
+            thread_url=thread_url(slug, no), title=first[:50],
+            email="sage" if t.get("isSage") else "",
+            op_id=(op.get("displayId") or "") if t.get("forceDisplayId") else "",
+            is_red=is_red, op_comment=text, board=board))
+    if sort == 4:       # 少順（API は多い順だけなので逆にする）
+        entries.reverse()
+    remember_ids(slug, pairs)
+    board.current_saved = len(entries)
+    return entries
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# スレ
+# ══════════════════════════════════════════════════════════════════════════════
+
+# 直前に読んだスレの中身（ThreadView はスレを読んだ直後に差分APIも呼んで
+# そうだね数を取るので、その時は同じ物を返して通信を増やさない）
+_recent_lock = threading.Lock()
+_recent: dict = {}            # uuid → {"t": monotonic, "seq_no": {seq: No}, "sd": {...}, …}
+_RECENT_REUSE_SEC = 5.0
+
+
+def _remember_recent(uid: str, posts: list, data: dict, now: float, r) -> dict:
+    seq_no = {}
+    sd = {}
+    for p in posts:
+        no = _post_no(p)
+        if not no:
+            continue
+        seq_no[int(p.get("seq") or 0)] = no
+        sd[str(no)] = str(int(p.get("sodaneCount") or 0))
+    rec = {"t": time.monotonic(), "seq_no": seq_no, "sd": sd,
+           "data": data, "now": now}
+    with _recent_lock:
+        old = _recent.get(uid)
+        if old:
+            merged = dict(old.get("seq_no") or {}); merged.update(seq_no)
+            rec["seq_no"] = merged
+        # スレの中身（大きい）は使い回す間だけ持つ。古い物からは外す
+        _lim = rec["t"] - _RECENT_REUSE_SEC
+        for v in _recent.values():
+            if v.get("t", 0) < _lim:
+                v.pop("data", None)
+        _recent[uid] = rec
+        if len(_recent) > 300:
+            for k in sorted(_recent, key=lambda k: _recent[k]["t"])[:100]:
+                _recent.pop(k, None)
+    return rec
+
+
+def _resolve_uuid(fetcher, slug: str, no: int) -> str:
+    uid = lookup_uuid(slug, no)
+    if uid:
+        return uid
+    # 表に無い（初めて見るスレ・表が消えた）→ カタログから探す
+    try:
+        data, _r, _err = _get_json(fetcher.session, f"/catalog/{slug}", slug, fetcher.timeout)
+        pairs = []
+        for t in (data or {}).get("threads") or []:
+            n = _post_no(t.get("opPost") or {})
+            if n and t.get("id"):
+                pairs.append((n, t["id"]))
+        remember_ids(slug, pairs)
+    except Exception as e:
+        print(f"[AIMG] スレのIDを探せません [{slug} No.{no}]: {e}")
+    return lookup_uuid(slug, no)
+
+
+def fetch_thread(fetcher, board, no: int):
+    """FutabaFetcher.fetch_thread と同じ約束で ThreadData を返す。
+
+    ・取れたら、ふたばの形の htm を作ってキャッシュへ置き、ふたばと同じ読み方で読む
+    ・期限が過ぎた（過去ログへ移った）スレは、最後の中身でキャッシュを更新してから
+      「404 Not Found (キャッシュ表示)」にする（ふたばでスレが落ちた時と同じ扱い）
+    ・取れない時はキャッシュ、それも無ければエラーだけの ThreadData"""
+    from futaba2b_models import ThreadData
+    slug = slug_of(board.base_url)
+    url = thread_url(slug, no)
+    now_str = datetime.datetime.now().strftime("%Y/%m/%d (%a) %H:%M:%S")
+
+    def _from_cache(err: str):
+        cached = fetcher._load_thread_cache(url)
+        if cached:
+            th = fetcher._parse_thread(cached, board, no, url)
+            fetcher._apply_sodane_sidecar(url, th)
+            th.is_cached = True
+            th.last_updated = now_str
+            th.error = err if "キャッシュ表示" in err else f"{err}  (キャッシュ表示)"
+            return th
+        return ThreadData(no=no, board=board, title=f"No.{no} - {board.name}",
+                          url=url, error=err)
+
+    uid = _resolve_uuid(fetcher, slug, no)
+    print(f"[AIMG] fetch_thread  {slug} No.{no}  id={uid or '(不明)'}")
+    if not uid:
+        # カタログにも無い＝もう板に無い。手元にあればそれを出す
+        return _from_cache("404 Not Found")
+    try:
+        data, r, err = _get_json(fetcher.session, f"/thread/{uid}", slug, fetcher.timeout)
+    except Exception as e:
+        print(f"[AIMG] fetch_thread  接続エラー: {e}")
+        return _from_cache(f"接続エラー (キャッシュ表示): {e}")
+    if data is None:
+        return _from_cache(err)
+    now = _server_now(r)
+    posts = [p for p in (data.get("posts") or []) if isinstance(p, dict)]
+    _remember_recent(uid, posts, data, now, r)
+    old = fetcher._load_thread_cache(url) or ""
+    html = build_thread_html(data, board, no, now, old_html=old)
+    fetcher._save_thread_cache(url, html)
+    fetcher._clear_diff_sidecar(url)
+    th = fetcher._parse_thread(html, board, no, url)
+    th.last_updated = now_str
+    th.received_count = len(th.res_list)
+    th.is_full = bool(data.get("closedAt"))
+    exp = _parse_iso(data.get("expiresAt", ""))
+    if exp is not None and not data.get("isPermanent"):
+        th.die_time = exp.astimezone(_JST).strftime("%H:%M")
+        if exp.timestamp() <= now:
+            # 期限切れ＝板からは消えて過去ログにある。ふたばでスレが落ちた時と同じにする
+            th.is_cached = True
+            th.error = "404 Not Found  (キャッシュ表示)"
+    print(f"[AIMG] fetch_thread  ok  res={len(th.res_list)}  full={th.is_full}  err={th.error!r}")
+    return th
+
+
+def _diff_result() -> dict:
+    return {"new_res": [], "rsc": 0, "is_full": False, "is_dead": False,
+            "die": "", "dielong": "", "nowtime": 0, "sd": {}, "error": ""}
+
+
+def _fill_life(result: dict, d: dict, now: float) -> None:
+    exp = _parse_iso(d.get("expiresAt", ""))
+    if exp is not None and not d.get("isPermanent"):
+        result["die"] = exp.astimezone(_JST).strftime("%H:%M")
+        result["dielong"] = format_datetime(exp.astimezone(datetime.timezone.utc), usegmt=True)
+    result["nowtime"] = int(now)
+    result["is_full"] = bool(d.get("closedAt"))
+    result["is_dead"] = bool(d.get("archivedAt")) or (
+        exp is not None and not d.get("isPermanent") and exp.timestamp() <= now)
+
+
+def _posts_to_res(fetcher, board, posts: list, show_id: bool) -> list:
+    """新しいレス（API の形）→ [ResData]。htm の1行を作ってふたばと同じ読み方で読む"""
+    from bs4 import BeautifulSoup
+    slug = slug_of(board.base_url)
+    out = []
+    for p in posts:
+        if not _post_no(p):
+            continue
+        soup = BeautifulSoup(res_table_html(p, slug, show_id), "html.parser")
+        rtd = soup.find("td", class_="rtd")
+        res = fetcher._parse_res_node(rtd, board) if rtd else None
+        if res is not None:
+            res.res_idx = int(p.get("seq") or 0)
+            out.append(res)
+    return out
+
+
+def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> dict:
+    """FutabaFetcher.fetch_thread_diff と同じ約束の dict を返す。
+
+    GET /threads/{id}/state でレス数・そうだね数・期限を見て、増えていれば
+    増えた所の「100件ずつの塊」（GET /threads/{id}/chunks/{n}）だけ取る。"""
+    result = _diff_result()
+    slug = slug_of(board.base_url)
+    uid = _resolve_uuid(fetcher, slug, no)
+    if not uid:
+        result["error"] = "404 Not Found"
+        return result
+    to = timeout or fetcher.timeout
+    with _recent_lock:
+        rec = dict(_recent.get(uid) or {})
+    seq_no = dict(rec.get("seq_no") or {})
+
+    # スレを読んだ直後（ThreadView がそうだね数を取りに来る）なら、その中身で答える
+    if rec and time.monotonic() - rec.get("t", 0) < _RECENT_REUSE_SEC and rec.get("data"):
+        d = rec["data"]
+        _fill_life(result, d, rec.get("now") or time.time())
+        result["sd"] = dict(rec.get("sd") or {})
+        result["rsc"] = max(seq_no) if seq_no else 0
+        show_id = bool(d.get("forceDisplayId"))
+        new_posts = [p for p in (d.get("posts") or []) if _post_no(p) >= start_no]
+        result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id)
+        return result
+
+    try:
+        st, r, err = _get_json(fetcher.session, f"/threads/{uid}/state", slug, to)
+    except Exception as e:
+        result["error"] = str(e)
+        return result
+    if st is None:
+        result["error"] = err
+        return result
+    now = _server_now(r)
+    _fill_life(result, st, now)
+    states = [s for s in (st.get("postStates") or []) if isinstance(s, dict)]
+    max_seq = max((int(s.get("seq") or 0) for s in states), default=0)
+    last_seq = max(seq_no) if seq_no else -1
+    show_id = bool(st.get("forceDisplayId"))
+    new_posts = []
+    if not seq_no:
+        # どのレスがどの No か分からない（再起動の直後など）→ 全部取る
+        try:
+            d, r2, err2 = _get_json(fetcher.session, f"/thread/{uid}", slug, to)
+        except Exception as e:
+            result["error"] = str(e)
+            return result
+        if d is None:
+            result["error"] = err2
+            return result
+        posts = [p for p in (d.get("posts") or []) if isinstance(p, dict)]
+        rec2 = _remember_recent(uid, posts, d, now, r2)
+        seq_no = rec2["seq_no"]
+        new_posts = [p for p in posts if _post_no(p) >= start_no]
+    else:
+        # 呼んだ側が持っているのは start_no の手前まで。知っているレスのうち
+        # start_no 以降の最初の物から取る（表示が古くて間が抜けている時のため）
+        known_ge = [s for s, n in seq_no.items() if n >= start_no]
+        first_seq = min(known_ge) if known_ge else last_seq + 1
+        got = []
+        if max_seq < first_seq:
+            first_seq = None
+        for n in (range(first_seq // 100, max_seq // 100 + 1) if first_seq is not None else ()):
+            try:
+                ch, _r3, err3 = _get_json(fetcher.session, f"/threads/{uid}/chunks/{n}", slug, to)
+            except Exception as e:
+                result["error"] = str(e)
+                return result
+            if ch is None:
+                result["error"] = err3
+                return result
+            got += [p for p in ch if isinstance(p, dict) and _post_no(p)]
+        for p in got:
+            seq_no[int(p.get("seq") or 0)] = _post_no(p)
+        with _recent_lock:
+            cur = _recent.get(uid)
+            if cur is not None:
+                cur.setdefault("seq_no", {}).update(seq_no)
+            else:
+                _recent[uid] = {"t": 0.0, "seq_no": dict(seq_no), "sd": {}}
+        new_posts = [p for p in got if _post_no(p) >= start_no]
+    sd = {}
+    for s in states:
+        if s.get("status") != "public":
+            continue
+        n = seq_no.get(int(s.get("seq") or 0))
+        if n:
+            sd[str(n)] = str(int((s.get("reactions") or {}).get("up") or 0))
+    result["sd"] = sd
+    result["rsc"] = max_seq
+    new_posts.sort(key=lambda p: int(p.get("seq") or 0))
+    result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id)
+    return result
+
+
+def fetch_raw_thread_html(fetcher, board, no: int) -> Optional[str]:
+    """ログ保存用: スレを取り直して、キャッシュの htm（ふたばの形）を返す"""
+    slug = slug_of(board.base_url)
+    try:
+        fetch_thread(fetcher, board, no)
+    except Exception as e:
+        print(f"[AIMG] fetch_raw_thread_html error: {e}")
+    return fetcher._load_thread_cache(thread_url(slug, no))
+
+
+def resolve_web_thread(fetcher, url: str) -> str:
+    """あいもげのサイトのスレの URL → 2BP の中のスレの URL（取れなければ ""）"""
+    slug, uid = parse_web_thread_url(url)
+    if not uid:
+        return ""
+    try:
+        data, _r, err = _get_json(fetcher.session, f"/thread/{uid}", slug, fetcher.timeout)
+    except Exception as e:
+        print(f"[AIMG] スレを開けません {url}: {e}")
+        return ""
+    if not data:
+        print(f"[AIMG] スレを開けません {url}: {err}")
+        return ""
+    op = next((p for p in data.get("posts") or [] if int(p.get("seq") or 0) == 0), None)
+    no = _post_no(op or {})
+    if not no:
+        return ""
+    remember_ids(slug, [(no, uid)])
+    return thread_url(slug, no)
+
+
+NOT_YET_POST = ("あいもげへの書き込み・削除・そうだねは、まだ 2BP からはできません。\n"
+                "（あいもげのサイトで行ってください）")

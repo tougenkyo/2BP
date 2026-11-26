@@ -157,6 +157,7 @@ def _fix_saved_res_idip(res) -> None:
 
 
 from futaba2b_const import UA, BBSMENU_URL, FUTABA_ERROR_PATTERNS, SEC_CH_UA, SEC_CH_UA_MOBILE, SEC_CH_UA_PLATFORM
+import futaba2b_aimg as _aimg   # あいもげ（nijiurachan.net）の板はこちらで扱う
 from futaba2b_models import (
     BoardCategory, BoardInfo, CatalogEntry, ResData, ThreadData,
     SearchHit, SearchResult,
@@ -623,6 +624,8 @@ class FutabaFetcher:
         サーバーが返す Set-Cookie（値の正規化・丸め）は無視し、
         ユーザー設定値を強制的にセッションクッキーに上書きする。
         """
+        if _aimg.is_aimg_board(board):
+            return True     # あいもげにはカタログの設定を送る先が無い
         try:
             cx = getattr(settings, "cat_cols",  14)
             cy = getattr(settings, "cat_rows",   6)
@@ -678,6 +681,9 @@ class FutabaFetcher:
         戻りはレス単位。ふたば側は板の全部を走査せず途中で止めるため、
         どこまで見たかは呼び出し側が SearchResult の範囲で判断する。"""
         kw = (keyword or "").strip()
+        if _aimg.is_aimg_board(board):
+            return SearchResult(keyword=kw, board_url=board.base_url,
+                                error="あいもげの板ではこの検索はまだ使えません")
         res = SearchResult(keyword=kw, board_url=board.base_url)
         if not kw:
             res.error = "検索する語を入れてください"
@@ -1566,6 +1572,8 @@ class FutabaFetcher:
         info を渡すと、このページで見えたいちばん新しいレス番号を info["max_no"] に
         入れる（通信が切れた投稿が、これより後ろに載ったかを探すため）。
         """
+        if _aimg.is_aimg_board(board):
+            return {}
         # GET でページを取得 → ptmt 等の認証クッキーをセッションに取得
         page_url = (board.base_url + f"res/{thread_no}.htm"
                     if thread_no else board.url)
@@ -1864,6 +1872,8 @@ class FutabaFetcher:
           document.getElementById("baseform").value = dataUri
         として baseform に入れて送っている（js=on / scsz / pthb / pthc は
         fetch_post_form が既に埋めている）。"""
+        if _aimg.is_aimg_board(board):
+            return False, _aimg.NOT_YET_POST, 0
         # ── 添付ファイルの実在チェック ──
         # 添付を指定しているのに実体が無い状態でそのまま送ると、本文だけが
         # 投稿されて「画像が貼れていない」レスになる（従来は黙って本文のみ送信
@@ -2132,6 +2142,8 @@ class FutabaFetcher:
         cols×rows を 100x100 に上書きして板の全生存スレを取得する。
         表示側(CatalogView)が cols×rows 件に絞って「14×6+隔離」相当に振る舞う。
         取得後はユーザ設定の cxyl に必ず復元する（描画やフォールバックの汚染防止）。"""
+        if _aimg.is_aimg_board(board):
+            return _aimg.fetch_catalog(self, board, sort)
         import time as _time
         url = (board.base_url + f"futaba.php?mode=cat&sort={sort}"
                if sort > 0 else board.catalog_url)
@@ -2224,6 +2236,8 @@ class FutabaFetcher:
         return entries
 
     def fetch_board_top(self, board: BoardInfo) -> list[CatalogEntry]:
+        if _aimg.is_aimg_board(board):
+            return []       # あいもげはカタログに全部入っている
         html = self._get_html(board.url)
         return self._parse_board_top(html, board) if html else []
 
@@ -2299,6 +2313,8 @@ class FutabaFetcher:
         ※ json 内の "rsc" は板単位では連番インデックスでありレス数ではない点に注意。
         ※ 隔離スレ（カタログから消えて json に残る）合成用に com/sub/thumb も返す。
         """
+        if _aimg.is_aimg_board(board):
+            return None     # あいもげに隔離スレは無い（カタログが全部）
         import random as _rand, json as _json
         url = board.base_url + f"futaba.php?mode=json&{_rand.random()}"
         try:
@@ -2347,6 +2363,8 @@ class FutabaFetcher:
           （フルGETで完全化されるため diff 不要）
         ・取得失敗時はディスクキャッシュの原本htmにフォールバックする
         ThreadData は作らず、生のHTML文字列のみ返す。"""
+        if _aimg.is_aimg_board(board):
+            return _aimg.fetch_raw_thread_html(self, board, no)
         url = board.base_url + f"res/{no}.htm"
         try:
             hdr: dict = {"Referer": board.url}
@@ -2388,6 +2406,8 @@ class FutabaFetcher:
         スレッドを取得する。失敗時はキャッシュから復元する。
         取得成功時は data/log/{path}.htm にキャッシュを保存する。
         """
+        if _aimg.is_aimg_board(board):
+            return _aimg.fetch_thread(self, board, no)
         url = board.base_url + f"res/{no}.htm"
         now_str = datetime.datetime.now().strftime("%Y/%m/%d (%a) %H:%M:%S")
         print(f'[NET] fetch_thread  url={url}')
@@ -2910,6 +2930,8 @@ class FutabaFetcher:
           "sd"        : dict           そうだね数 {レスNo文字列: 件数文字列}
           "error"     : str            エラー文字列（正常時は空）
         """
+        if _aimg.is_aimg_board(board):
+            return _aimg.fetch_thread_diff(self, board, no, start_no, timeout=timeout)
         import random as _rand, json as _json
         result = {
             "new_res": [], "rsc": 0, "is_full": False, "is_dead": False,
@@ -3045,6 +3067,8 @@ class FutabaFetcher:
                    onlyimg: bool = False,
                    thread_url: str = "") -> tuple[bool, str]:
         """記事削除 (usrdel mode) – Referer はスレッドURL"""
+        if _aimg.is_aimg_board(board):
+            return False, _aimg.NOT_YET_POST
         import urllib.parse as _up
         onlyimgdel = "on" if onlyimg else ""
         safe_pwd   = _up.quote(pwd, safe="")
@@ -3074,6 +3098,8 @@ class FutabaFetcher:
     def report_del(self, board: "BoardInfo", no: int,
                    thread_url: str = "") -> tuple[bool, str]:
         """削除依頼を board と同じサーバーの /del.php に送信"""
+        if _aimg.is_aimg_board(board):
+            return False, _aimg.NOT_YET_POST
         import urllib.parse as _up
         parsed  = _up.urlparse(board.url)
         host    = parsed.hostname or ""
@@ -3102,6 +3128,9 @@ class FutabaFetcher:
         そうだね (いいね) を送信して更新後のカウントを返す。
         GET /sd.php?{board_code}.{res_no}
         """
+        if _aimg.is_aimg_board(board):
+            print("[AIMG] そうだねはまだ送れません")
+            return -1
         parsed = urllib.parse.urlparse(board.url)
         hostname = parsed.hostname or ""
         board_code = parsed.path.split("/")[1] if parsed.path else ""
@@ -3179,25 +3208,12 @@ class FutabaFetcher:
         # ふたばの src/ はリクエストヘッダで弾く対策があり、Referer 無し／
         # Sec-Fetch 無しの素のリクエストに 404 を返すことがある。
         # ブラウザが <img> を読む時と同じヘッダ構成にする。
-        parsed  = urllib.parse.urlparse(url)
-        segs    = [s for s in parsed.path.split("/") if s]
-        referer = f"{parsed.scheme}://{parsed.hostname}/"
-        if segs:
-            referer += segs[0] + "/"
-        hdr = {
-            "Referer":        referer,
-            "Accept":         "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-            "Sec-Fetch-Dest": "image",
-            "Sec-Fetch-Mode": "no-cors",
-            "Sec-Fetch-Site": "same-origin",
-            # 画像取得ではナビゲーション用ヘッダを送らない（None で除去）
-            "Upgrade-Insecure-Requests": None,
-        }
+        net_url, hdr = self._image_request(url)
         attempts = 3 if retry_404 else 1
         last_err = None
         for i in range(attempts):
             try:
-                r = self.session.get(url, headers=hdr, timeout=self.timeout)
+                r = self.session.get(net_url, headers=hdr, timeout=self.timeout)
                 # スレ落ち直後の一時的 404 → 間隔を空けて再試行
                 if r.status_code == 404 and retry_404 and i < attempts - 1:
                     time.sleep(1.5 * (i + 1))
@@ -3302,19 +3318,7 @@ class FutabaFetcher:
             p = self._img_disk_path(url)
             if p.exists():
                 return
-            parsed  = urllib.parse.urlparse(url)
-            segs    = [s for s in parsed.path.split("/") if s]
-            referer = f"{parsed.scheme}://{parsed.hostname}/"
-            if segs:
-                referer += segs[0] + "/"
-            hdr = {
-                "Referer":        referer,
-                "Accept":         "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                "Sec-Fetch-Dest": "image",
-                "Sec-Fetch-Mode": "no-cors",
-                "Sec-Fetch-Site": "same-origin",
-                "Upgrade-Insecure-Requests": None,
-            }
+            net_url, hdr = self._image_request(url)
             # ストリーミング取得し、チャンク間でキャンセルを確認して即中断する
             # （閉じた瞬間に実行中の大きな画像DLも止める）。
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -3322,7 +3326,7 @@ class FutabaFetcher:
             cancelled = False
             got = 0
             _hdrs = None
-            with self.session.get(url, headers=hdr, stream=True,
+            with self.session.get(net_url, headers=hdr, stream=True,
                                   timeout=self.timeout) as r:
                 if not r.ok:
                     return
@@ -3354,6 +3358,34 @@ class FutabaFetcher:
         except Exception:
             try: tmp.unlink(missing_ok=True)
             except (OSError, NameError, UnboundLocalError): pass
+
+    @staticmethod
+    def _image_request(url: str) -> tuple:
+        """画像を取りに行く (URL, ヘッダ)。
+
+        ふたばの src/ はリクエストヘッダで弾く対策があり、Referer 無し／
+        Sec-Fetch 無しの素のリクエストに 404 を返すことがある。
+        ブラウザが <img> を読む時と同じヘッダ構成にする。
+        あいもげの画像（2BP の中の形）は本当の置き場へ取りに行く。置き場は
+        許していないサイトからの Referer を拒むので、Referer を送らない。"""
+        aimg = _aimg.is_aimg_image(url)
+        referer = None
+        if not aimg:
+            parsed  = urllib.parse.urlparse(url)
+            segs    = [s for s in parsed.path.split("/") if s]
+            referer = f"{parsed.scheme}://{parsed.hostname}/"
+            if segs:
+                referer += segs[0] + "/"
+        hdr = {
+            "Referer":        referer,          # あいもげは None（送らない）
+            "Accept":         "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            "Sec-Fetch-Dest": "image",
+            "Sec-Fetch-Mode": "no-cors",
+            "Sec-Fetch-Site": "cross-site" if aimg else "same-origin",
+            # 画像取得ではナビゲーション用ヘッダを送らない（None で除去）
+            "Upgrade-Insecure-Requests": None,
+        }
+        return (_aimg.real_image_url(url) if aimg else url), hdr
 
     def _img_disk_path(self, url: str) -> Path:
         parsed = urllib.parse.urlparse(url)

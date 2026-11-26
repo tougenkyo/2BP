@@ -864,6 +864,15 @@ class MainWindow(QMainWindow):
         finally:
             self._fetcher.timeout = orig
         self._bbsmenu_signal.emit(cats)  # Signal 経由でメインスレッドに渡す
+        # あいもげの板の一覧の控えを、1日に1回だけ取り直す（次の起動から使う）
+        try:
+            import futaba2b_aimg as _aimg, time as _t
+            _age = (_t.time() - _aimg.BOARDS_FILE.stat().st_mtime
+                    if _aimg.BOARDS_FILE.exists() else 1e9)
+            if _age > 86400:
+                _aimg.refresh_board_list(self._fetcher.session)
+        except Exception as _e:
+            print(f"[AIMG] 板の一覧の控えを更新できません: {_e}")
 
     def _on_bbsmenu_loaded(self, cats: list):
         if hasattr(self, "_retry_btn"):
@@ -947,6 +956,15 @@ class MainWindow(QMainWindow):
         result = []
         if niji_boards:
             result.append(BoardCategory(name="二次元裏", boards=niji_boards))
+        # あいもげ（nijiurachan.net）の板。ふたばの板一覧とは別に、二次元裏の次へ置く
+        try:
+            import futaba2b_aimg as _aimg
+            _ab = [BoardInfo(name=_n, url=_aimg.board_url(_s))
+                   for _s, _n in _aimg.board_list()]
+            if _ab:
+                result.append(BoardCategory(name=_aimg.GROUP_NAME, boards=_ab))
+        except Exception as _e:
+            print(f"[AIMG] 板の一覧を出せません: {_e}")
         result.extend(filtered)
         return result, custom_urls
 
@@ -1107,6 +1125,8 @@ class MainWindow(QMainWindow):
         pane.tab_closing.connect(self._ar_mgr.remove_by_view)
         _sm = re.match(r'https?://([^.]+)\.', board.url or '')
         _sv = f"（{_sm.group(1)}）" if _sm else ''
+        if "//nijiurachan.net/b/" in (board.url or ''):
+            _sv = "（あいもげ）"
         _tab_name = f"{board.name}{_sv}" if board.name else "板"
         # addTab の前にプレースホルダ・ウェルカムタブを削除する
         # （addTab後に removeTab すると一瞬タブが0枚になりウィンドウが消える）
@@ -1126,10 +1146,29 @@ class MainWindow(QMainWindow):
         return pane
 
     def _open_thread_url(self, url: str, target_res: int = 0):
-        m = re.search(r"(https?://[^/]+/[^/]+/).*?res/(\d+)", url)
-        if not m:
+        import futaba2b_aimg as _aimg
+        if _aimg.parse_web_thread_url(url)[1]:
+            # あいもげのサイトのスレの URL（/b/{板}/thread/{UUID}）。スレ本文の No を
+            # 調べてから開く（通信するので裏で）
+            def _resolve(u=url, t=target_res):
+                tu = _aimg.resolve_web_thread(self._fetcher, u)
+                if tu:
+                    self._main_thread_call.emit(lambda: self._open_thread_url(tu, t))
+                else:
+                    self._main_thread_call.emit(
+                        lambda: self._st_log.setText(f"スレを開けませんでした: {u}"))
+            threading.Thread(target=_resolve, daemon=True).start()
             return
-        base = m.group(1); no = int(m.group(2))
+        if _aimg.is_aimg_url(url):
+            m = re.search(r"res/(\d+)", url)
+            if not m:
+                return
+            base = _aimg.base_url(_aimg.slug_of(url)); no = int(m.group(1))
+        else:
+            m = re.search(r"(https?://[^/]+/[^/]+/).*?res/(\d+)", url)
+            if not m:
+                return
+            base = m.group(1); no = int(m.group(2))
         board = None
         for i in range(self._outer_tabs.count()):
             w = self._outer_tabs.widget(i)
@@ -5611,6 +5650,17 @@ class MainWindow(QMainWindow):
         if url.startswith("http://"):
             url = "https://" + url[7:]
             self._url_bar.setText(url)
+        import futaba2b_aimg as _aimg
+        if _aimg.parse_web_thread_url(url)[1] or (_aimg.is_aimg_url(url) and "/res/" in url):
+            self._open_thread_url(url)          # あいもげのスレ
+            return
+        _am = re.match(r"https?://(?:www\.)?nijiurachan\.net/b/([A-Za-z0-9_-]+)/?(?:$|[?#]|futaba\.htm)", url)
+        if _am:
+            # あいもげの板（サイトの板の URL でも 2BP の中の形でも）
+            _slug = _am.group(1)
+            _name = dict(_aimg.board_list()).get(_slug, _slug)
+            self._on_board_selected(BoardInfo(name=_name, url=_aimg.board_url(_slug)))
+            return
         if "futaba.htm" in url:
             parts = urllib.parse.urlparse(url)
             name  = parts.path.split("/")[-2]

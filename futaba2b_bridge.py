@@ -127,6 +127,10 @@ class ThreadBridge(QObject):
         import re as _re
         if _re.search(r'https?://[a-z0-9]+\.2chan\.net/[^/]+/res/\d+\.htm', url):
             self.futaba_thread_open_requested.emit(url)
+        elif _re.match(r'https?://(?:www\.)?nijiurachan\.net/b/[A-Za-z0-9_-]+/'
+                       r'(?:thread/[0-9a-fA-F-]{36}|res/\d+\.htm)', url):
+            # あいもげのスレもタブで開く
+            self.futaba_thread_open_requested.emit(url)
         else:
             self.url_open_requested.emit(url)
 

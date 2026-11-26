@@ -12,7 +12,11 @@ def board_display_name(board_name: str, board_url: str) -> str:
     """板名の表示用文字列。二次元裏はサーバーが may / img 等に分かれていて
     板名だけでは区別が付かないため、サブドメインを括弧書きで添える。
       例: 二次元裏(may) / 二次元裏(img)
+    あいもげ（nijiurachan.net）の板は、ふたばの同じ名前の板と区別が付くよう
+    「(あいもげ)」を添える。  例: 二次元裏(あいもげ)
     それ以外の板・URL不明時は板名をそのまま返す。"""
+    if board_url and "//nijiurachan.net/b/" in board_url:
+        return f"{board_name}(あいもげ)" if board_name else "あいもげ"
     if board_name == "二次元裏" and board_url:
         m = re.search(r'//(\w+)\.2chan\.net/', board_url)
         if m:

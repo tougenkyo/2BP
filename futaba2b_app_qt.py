@@ -5,6 +5,26 @@ v0.6.011
 from __future__ import annotations
 import sys, re, time, threading, webbrowser, urllib.parse
 
+
+def aimg_external_url(url: str) -> str:
+    """あいもげの板・スレ・画像の URL（2BP の中の形）→ サイトや置き場で開ける URL。
+    あいもげの物でなければそのまま返す。"""
+    if not url or "nijiurachan.net/b/" not in url:
+        return url
+    try:
+        import futaba2b_aimg as _ag
+        if _ag.is_aimg_image(url):
+            return _ag.real_image_url(url)
+        if _ag.is_aimg_url(url):
+            if "/res/" in url:
+                return _ag.web_thread_url(url)
+            if url.endswith("/futaba.htm") or url.endswith("/"):
+                return f"{_ag.SITE}/b/{_ag.slug_of(url)}"
+    except Exception:
+        pass
+    return url
+
+
 def _open_url(url: str) -> None:
     """URLを外部ブラウザで確実に開く。
     QDesktopServices.openUrl が正攻法（GUIスレッドからShellExecuteを正しく呼ぶ）。
@@ -18,6 +38,8 @@ def _open_url(url: str) -> None:
     # ふたばの外部リンクラッパー「…bin/jump.php?実URL」を除去
     if "jump.php?" in url:
         url = url.split("jump.php?", 1)[1]
+    # あいもげの板・スレ・画像は、2BP の中の形からサイトで開ける形へ戻す
+    url = aimg_external_url(url)
     # ① Qt標準（最も確実）
     try:
         from PySide6.QtGui import QDesktopServices
@@ -88,6 +110,7 @@ from PySide6.QtWebChannel import QWebChannel
 from futaba2b_models   import (BoardInfo, BoardCategory, AutoRefreshEntry, CatalogEntry,
                                board_display_name)
 from futaba2b_network  import FutabaFetcher
+import futaba2b_aimg as _aimg
 from futaba2b_settings import AppSettings, NgFilter
 from futaba2b_html     import (thread_to_html, catalog_to_html, render_res, search_to_html,
                                THREAD_CSS, WEBCHANNEL_JS, QUOTE_IND_JS, is_ng_catalog_entry,
@@ -124,7 +147,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.564"
+APP_VER = "0.9.565"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2849,6 +2872,33 @@ class Interceptor(QWebEngineUrlRequestInterceptor):
         if "2chan.net" in url or "futaba" in url:
             info.setHttpHeader(b"Referer",    b"https://www.2chan.net/")
             info.setHttpHeader(b"User-Agent", UA.encode())
+
+
+class AimgImageInterceptor(QWebEngineUrlRequestInterceptor):
+    """あいもげの画像だけを本当の置き場（storage.nijiurachan.net）へ回す。
+
+    あいもげの画像は、2BP の中では /b/{板}/src/・/thumb/ の形にしてある
+    （ふたばと同じ読み方・保存のしかたにするため）。ふたばの読み込みには何もしない。
+
+    ※ setUrlRequestInterceptor は渡した物を持ってくれない（PySide6）。その場で作って
+      渡すとすぐ片付けられて一度も呼ばれない（上の Interceptor がそうなっていて、
+      ふたばへの Referer の書き換えは今まで効いていなかった。ふたばはそれで
+      問題なく読めているので、そちらは今のまま触らない）。これは1つ作って持ち続ける。"""
+    def interceptRequest(self, info: QWebEngineUrlRequestInfo):
+        url = info.requestUrl().toString()
+        if "nijiurachan.net/b/" in url and _aimg.is_aimg_image(url):
+            info.redirect(QUrl(_aimg.real_image_url(url)))
+
+
+_aimg_icpt = None
+
+
+def _web_interceptor():
+    """プロファイルに付けるインターセプター（持ち続ける1つ）"""
+    global _aimg_icpt
+    if _aimg_icpt is None:
+        _aimg_icpt = AimgImageInterceptor()
+    return _aimg_icpt
 
 
 def _carry_over_deleted_content(old_thread, new_thread):
@@ -5741,7 +5791,8 @@ class BoardPane(QWidget):
 
     def _ctx_copy_url(self):
         url = self._get_tab_url(self._ctx_tab_idx)
-        if url: QGuiApplication.clipboard().setText(url)
+        # あいもげのスレはサイトで開ける形にして写す
+        if url: QGuiApplication.clipboard().setText(aimg_external_url(url))
 
     def _ctx_open_browser(self):
         url = self._get_tab_url(self._ctx_tab_idx)
@@ -6798,7 +6849,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # off-the-record（名前なし）: ディスクキャッシュを一切作らない
         self._profile     = QWebEngineProfile(self)
         self._profile.setHttpUserAgent(UA)
-        self._profile.setUrlRequestInterceptor(Interceptor())
+        self._profile.setUrlRequestInterceptor(_web_interceptor())
         # file:// 経由でロードしたHTMLからhttps://画像・動画を読み込めるようにする
         self._profile.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
@@ -12399,7 +12450,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         # off-the-record: ディスクキャッシュなし
         self._profile = QWebEngineProfile(self)
         self._profile.setHttpUserAgent(UA)
-        self._profile.setUrlRequestInterceptor(Interceptor())
+        self._profile.setUrlRequestInterceptor(_web_interceptor())
         # file:// 経由でロードしたHTMLからhttps://サムネイルを読み込めるようにする
         self._profile.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
@@ -13456,7 +13507,10 @@ class CatalogView(_MouseGestureMixin, QWidget):
 
     def _display_capacity(self) -> int:
         """表示カタログの最大件数 = cols×rows（cxyl由来）。
-        大取得(100x100)した _all_entries を表示用に絞る上限。"""
+        大取得(100x100)した _all_entries を表示用に絞る上限。
+        あいもげの板は、サイトのカタログと同じく全部出す（絞らない）。"""
+        if self._board and _aimg.is_aimg_board(self._board):
+            return 100000
         cxyl = None
         if self._board:
             from futaba2b_settings import get_board_settings as _gbs
@@ -14425,7 +14479,7 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         # ふたばのサムネ(https)を読むため LocalContentCanAccessRemoteUrls を許可。
         self._profile = QWebEngineProfile(self)
         self._profile.setHttpUserAgent(UA)
-        self._profile.setUrlRequestInterceptor(Interceptor())
+        self._profile.setUrlRequestInterceptor(_web_interceptor())
         self._profile.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self._page    = _DebugPage(self._profile, self._profile)
@@ -16807,7 +16861,7 @@ class ImageTabView(_MouseGestureMixin, QWidget):
 
         # ── WebEngine ビュー（画像・WebM 用）────────────────────────────
         profile = QWebEngineProfile(self)  # off-the-record: ディスクキャッシュなし
-        profile.setHttpUserAgent(UA); profile.setUrlRequestInterceptor(Interceptor())
+        profile.setHttpUserAgent(UA); profile.setUrlRequestInterceptor(_web_interceptor())
         # ローカルキャッシュ(file://)からの画像/webm表示と、リモートURLフォールバックの
         # 両方を許可する（ページのベースURLを file:// にするため両属性が必要）。
         profile.settings().setAttribute(
@@ -16862,7 +16916,7 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         res_ov_lay.setContentsMargins(0, 0, 0, 0)
         res_ov_profile = QWebEngineProfile(self)  # off-the-record
         res_ov_profile.setHttpUserAgent(UA)
-        res_ov_profile.setUrlRequestInterceptor(Interceptor())
+        res_ov_profile.setUrlRequestInterceptor(_web_interceptor())
         # file:// 経由でロードしたHTMLからhttps://サムネイルを読み込めるようにする
         # （これが無いとレス元のサムネイル画像が表示されない）
         res_ov_profile.settings().setAttribute(
