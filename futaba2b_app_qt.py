@@ -25,6 +25,15 @@ def aimg_external_url(url: str) -> str:
     return url
 
 
+def aimg_copy_text(text: str) -> str:
+    """クリップボードへ入れる文字。あいもげの URL 1つだけなら、外で開ける形にする。
+    （画像・スレの「URLをコピー」。選んだ本文の中の URL などは変えない）"""
+    t = (text or "").strip()
+    if t and "nijiurachan.net/b/" in t and not any(c.isspace() for c in t):
+        return aimg_external_url(t)
+    return text
+
+
 def _open_url(url: str) -> None:
     """URLを外部ブラウザで確実に開く。
     QDesktopServices.openUrl が正攻法（GUIスレッドからShellExecuteを正しく呼ぶ）。
@@ -147,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.568"
+APP_VER = "0.9.569"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -770,7 +779,7 @@ class _ImageWebView(QWebEngineView):
             # デフォルト引数で URL を受けると bool で上書きされて TypeError になる。
             def _copy_addr(_checked=False, _u=img_url):
                 from PySide6.QtWidgets import QApplication
-                QApplication.clipboard().setText(str(_u or ""))
+                QApplication.clipboard().setText(aimg_copy_text(str(_u or "")))
             addr_act = menu.addAction("画像アドレスをコピー")
             addr_act.triggered.connect(_copy_addr)
             if keep:
@@ -6441,7 +6450,8 @@ class VideoPlayerWindow(QWidget):
         self._lbl_load.hide()
         self._video.show()
         self._player.setVideoOutput(self._video)
-        self._player.setSource(QUrl(url))
+        # あいもげの動画は仮の住所なので、本当の置き場から流す
+        self._player.setSource(QUrl(aimg_external_url(url)))
         self._player.play()
 
     # ── コントロール ───────────────────────────────────────────────────────
@@ -7099,7 +7109,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         """テキスト選択メニューの「コピー」→ クリップボードにコピー"""
         if text:
             from PySide6.QtWidgets import QApplication
-            QApplication.clipboard().setText(text)
+            QApplication.clipboard().setText(aimg_copy_text(text))
 
     def _on_ng_image(self, img_url: str):
         """画像右クリック「NG画像登録」→ URLから画像を取得してMD5を計算しダイアログ表示"""
@@ -12711,7 +12721,12 @@ class CatalogView(_MouseGestureMixin, QWidget):
             self._hover_img_lbl.clear()
         else:
             import threading as _th, urllib.request as _ur
-            _thumb_url = thumb_url.replace("/cat/", "/thumb/")
+            if _aimg.is_aimg_image(thumb_url):
+                # あいもげのサムネは仮の住所。直に取りにいくので本当の置き場へ戻す
+                # （以前はここで取れず、画像も、画像の下に載せる本文も出なかった）
+                _thumb_url = _aimg.real_image_url(thumb_url)
+            else:
+                _thumb_url = thumb_url.replace("/cat/", "/thumb/")
             def _load_img(_s=_seq):
                 try:
                     with _ur.urlopen(_thumb_url, timeout=3) as resp:
@@ -12960,7 +12975,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
 
     def _copy_to_clipboard(self, text: str):
         """クリップボードにテキストをコピー"""
-        QGuiApplication.clipboard().setText(text)
+        QGuiApplication.clipboard().setText(aimg_copy_text(text))
 
     def _on_add_thread_ng(self, url: str):
         """右クリック→このスレをNGにする"""
@@ -14537,7 +14552,7 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         self._bridge.thread_bg_open_at_requested.connect(self.thread_open_at_bg.emit)
         self._bridge.url_open_requested.connect(_open_url)
         self._bridge.copy_to_clipboard_requested.connect(
-            lambda t: QGuiApplication.clipboard().setText(t))
+            lambda t: QGuiApplication.clipboard().setText(aimg_copy_text(t)))
         # 検索結果の右クリックから、スレを開かずにNG・削除依頼を出せるようにする
         self._bridge.add_thread_ng_requested.connect(self._on_add_thread_ng)
         self._bridge.catalog_del_requested.connect(self._on_search_del)
@@ -16831,7 +16846,8 @@ class ImageTabView(_MouseGestureMixin, QWidget):
                 from urllib.parse import quote as _q
                 if not self._img_list:
                     return
-                raw_url = self._img_list[self._idx].get("url", "")
+                # あいもげの画像は仮の住所なので、外から取れる本当の置き場を渡す
+                raw_url = aimg_external_url(self._img_list[self._idx].get("url", ""))
                 if raw_url:
                     import webbrowser as _wb
                     _open_url(_tpl.replace("{url}", _q(raw_url, safe="")))

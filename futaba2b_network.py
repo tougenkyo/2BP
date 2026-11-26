@@ -526,6 +526,24 @@ def judge_posted_res(res_list, after_no: int, comment: str, email: str,
     return "absent", 0
 
 
+class _AimgImageAdapter(HTTPAdapter):
+    """あいもげの画像の仮の住所を、送る直前に本当の置き場（storage）へ差し替える。
+    画像でない物（板・スレの仮の住所）はそのまま通す。置き場は別の所なので、
+    nijiurachan.net 向けの Cookie・Referer・Origin は付けない。"""
+
+    def send(self, request, **kw):
+        try:
+            if _aimg.is_aimg_image(request.url):
+                request.url = _aimg.real_image_url(request.url)
+                for _h in ("Cookie", "Referer", "Origin"):
+                    request.headers.pop(_h, None)
+                if "Sec-Fetch-Site" in request.headers:
+                    request.headers["Sec-Fetch-Site"] = "cross-site"
+        except Exception:
+            pass
+        return super().send(request, **kw)
+
+
 class FutabaFetcher:
     """
     ふたばへのHTTP通信とHTML解析を一手に担う。
@@ -554,6 +572,14 @@ class FutabaFetcher:
         _adapter = HTTPAdapter(max_retries=_retry)
         self.session.mount("https://", _adapter)
         self.session.mount("http://", _adapter)
+        # あいもげの画像は、2BP の中では nijiurachan.net/b/{slug}/src|thumb/… という仮の
+        # 住所で持っている（そこには実物が無い）。画像タブの保存・動画・一括保存など、
+        # この session で直に取りにいく所はどこでも、送る直前に本当の置き場へ差し替える
+        _aimg_adapter = _AimgImageAdapter(max_retries=Retry(
+            total=2, connect=2, read=2, redirect=0, status=0, backoff_factor=0.3,
+            raise_on_status=False, raise_on_redirect=False))
+        self.session.mount("https://nijiurachan.net/b/", _aimg_adapter)
+        self.session.mount("https://www.nijiurachan.net/b/", _aimg_adapter)
         self._img_cache: dict[str, bytes] = {}  # url→bytes メモリキャッシュ
         self._img_cache_bytes: int = 0          # _img_cache の合計バイト数（上限管理用）
         self._prefetch_seen: set[str] = set()   # 先読み済み/投入済みURL（重複投入防止）
