@@ -709,8 +709,7 @@ class FutabaFetcher:
         どこまで見たかは呼び出し側が SearchResult の範囲で判断する。"""
         kw = (keyword or "").strip()
         if _aimg.is_aimg_board(board):
-            return SearchResult(keyword=kw, board_url=board.base_url,
-                                error="あいもげの板ではこの検索はまだ使えません")
+            return _aimg.search_board(self, board, kw)
         res = SearchResult(keyword=kw, board_url=board.base_url)
         if not kw:
             res.error = "検索する語を入れてください"

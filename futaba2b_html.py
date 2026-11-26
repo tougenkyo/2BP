@@ -3852,9 +3852,12 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
     head.append('</div>')
 
     is_cache = (getattr(result, "source", "futaba") == "cache")
+    # あいもげの板は、あいもげの検索（新しい順・途中で打ち切る作りではない）
+    is_aimg = (getattr(result, "source", "futaba") == "aimg")
     head.append('<div class="sr-range">'
                 + ('検索先: 手元のキャッシュ（開いたことのあるスレ）'
-                   if is_cache else '検索先: ふたばの検索モード')
+                   if is_cache else '検索先: あいもげの検索'
+                   if is_aimg else '検索先: ふたばの検索モード')
                 + '</div>')
 
     notes: list = []
@@ -3865,6 +3868,7 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
         _t_lo = _sr_time(min(hits, key=lambda h: h.no).datetime_str)
         _t_hi = _sr_time(max(hits, key=lambda h: h.no).datetime_str)
         _scan = (f'　{result.scanned}スレを走査' if is_cache
+                 else f'　{_html.escape(_t_lo)} 〜 {_html.escape(_t_hi)}' if is_aimg
                  else f'　走査できた範囲: {_html.escape(_t_lo)} 〜 '
                       f'{_html.escape(_t_hi)}'
                       f'（No.{result.first_no} 〜 No.{result.last_no}）')
@@ -3882,7 +3886,7 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
                     f'<div class="sr-note"><b>{result.count}件で打ち切りました</b><br>'
                     '新しいスレから順に探しているので、古いスレのぶんが'
                     '残っています。もっと絞り込める語で検索し直してください。</div>')
-        else:
+        elif not is_aimg:
             stale = result.stale_minutes()
             if stale >= 10:
                 notes.append(
@@ -3896,7 +3900,7 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
     else:
         head.append('<div class="sr-range">0件</div>')
 
-    if not err and not is_cache and 0 < len(kw) <= 2:
+    if not err and not is_cache and not is_aimg and 0 < len(kw) <= 2:
         notes.append(
             '<div class="sr-note">検索語が短いと、ふたば側が板の古いところだけを見て'
             '打ち切ってしまい、ヒット数が実際よりずっと少なくなります。'

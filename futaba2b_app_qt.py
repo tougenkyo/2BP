@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.569"
+APP_VER = "0.9.570"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -14594,10 +14594,20 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
 
     def set_board(self, board: BoardInfo):
         self._board = board
+        self._label_source()
+
+    def _label_source(self):
+        """検索先の1つ目の名前を板に合わせる（あいもげの板では「あいもげ」）"""
+        try:
+            _ag = _aimg.is_aimg_board(self._board)
+            self._src.setItemText(0, "あいもげ" if _ag else "ふたば")
+        except Exception:
+            pass
 
     def search(self, board: BoardInfo, keyword: str):
         """板とキーワードを与えて検索する（タブを開いた側から呼ぶ）"""
         self._board = board
+        self._label_source()
         self._edit.setText(keyword or "")
         self.run_search()
 
@@ -14677,7 +14687,8 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
             self._lbl.setText(f"{result.count}件 / {result.thread_count}スレ"
                               f"　{result.scanned}スレを走査{_cut}")
         else:
-            _cut = "（途中で打ち切られています）" if result.stale_minutes() >= 10 else ""
+            _cut = ("（途中で打ち切られています）"
+                    if result.source != "aimg" and result.stale_minutes() >= 10 else "")
             self._lbl.setText(f"{result.count}件 / {result.thread_count}スレ{_cut}")
         self._render()
         self.title_changed.emit(self.tab_label())

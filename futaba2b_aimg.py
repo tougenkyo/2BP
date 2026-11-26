@@ -906,6 +906,130 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
     return result
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 板内検索
+# ══════════════════════════════════════════════════════════════════════════════
+
+_SEARCH_OP_LOOKUP_MAX = 30      # スレの No が分からない時に、1回の検索で問い合わせる上限
+
+
+def uuid_to_no(slug: str, uid: str) -> int:
+    """No→UUID の表を逆に引く。無ければ 0"""
+    if not uid:
+        return 0
+    with _ids_lock:
+        for k, v in (_ids_load().get(slug) or {}).items():
+            if v == uid:
+                try:
+                    return int(k)
+                except ValueError:
+                    return 0
+    return 0
+
+
+def _op_no_of(fetcher, slug: str, uid: str) -> int:
+    """スレの最初の100件の束を引いて、スレ本文（seq 0）の No を知る"""
+    try:
+        data, _r, _e = _get_json(fetcher.session, f"/threads/{uid}/chunks/0", slug, 20)
+        # 束は投稿の配列で返る（念のため {"posts": [...]} の形も読む）
+        items = data if isinstance(data, list) else (data or {}).get("posts") or []
+        for p in items:
+            if not isinstance(p, dict):
+                continue
+            if int(p.get("seq") if p.get("seq") is not None else -1) == 0:
+                no = _post_no(p)
+                if no:
+                    remember_ids(slug, [(no, uid)])
+                return no
+    except Exception as e:
+        print(f"[AIMG] 検索: スレの No を引けません {uid}: {e}")
+    return 0
+
+
+def _search_com_html(body: str) -> str:
+    """ふたばの検索結果の com と同じ形（<br> 区切り・引用は緑）"""
+    b = body_to_blockquote(body)
+    return b[len("<blockquote>"):-len("</blockquote>")]
+
+
+def search_board(fetcher, board, keyword: str, scope: str = "all"):
+    """FutabaFetcher.search_board と同じ約束で SearchResult を返す（GET /search）。
+    あいもげの検索は板の公開投稿を新しい順に返す。返信は「どのスレのレスか」を
+    スレの UUID で返すので、2BP のスレの No（スレ本文の No）に引き直す。"""
+    from futaba2b_models import SearchResult, SearchHit
+    kw = (keyword or "").strip()
+    slug = slug_of(board.base_url)
+    res = SearchResult(keyword=kw, board_url=board.base_url, source="aimg")
+    if not kw:
+        res.error = "検索する語を入れてください"
+        return res
+    if len(kw) > 100:
+        res.error = "検索する語が長すぎます（あいもげは100字まで）"
+        return res
+    try:
+        data, r, err = _get_json(fetcher.session, "/search", slug, fetcher.timeout,
+                                 params={"q": kw, "scope": scope})
+    except Exception as e:
+        res.error = f"接続エラー: {e}"
+        return res
+    if data is None:
+        res.error = err or "検索に失敗しました"
+        return res
+    try:
+        res.server_now = datetime.datetime.fromtimestamp(
+            _server_now(r), _JST).strftime("%H:%M:%S")
+    except Exception:
+        pass
+    posts = [p for p in (data.get("posts") or []) if isinstance(p, dict)]
+    # スレの UUID → スレ本文の No
+    op_no: dict = {}
+    for p in posts:
+        if p.get("seq") == 0 and _post_no(p):
+            op_no[p.get("threadId")] = _post_no(p)
+            remember_ids(slug, [(_post_no(p), p.get("threadId"))])
+    asked = 0
+    unknown = 0
+    for p in posts:
+        tid = p.get("threadId") or ""
+        no = _post_no(p)
+        if not no or not tid:
+            continue
+        if tid not in op_no:
+            n = uuid_to_no(slug, tid)
+            if not n and asked < _SEARCH_OP_LOOKUP_MAX:
+                asked += 1
+                n = _op_no_of(fetcher, slug, tid)
+            op_no[tid] = n
+        tno = op_no.get(tid) or 0
+        if not tno:
+            unknown += 1
+            continue
+        body = p.get("body") or ""
+        a = _first_attachment(p)
+        img = th = name = ""
+        tw = thh = 0
+        if a and a.get("originalUrl"):
+            img = to_virtual_image(a["originalUrl"], slug, "src")
+            th = to_virtual_image(a.get("thumbnailUrl") or a["originalUrl"], slug, "thumb")
+            name = img.rsplit("/", 1)[-1].split("?", 1)[0]
+            tw, thh = _fit(a.get("width"), a.get("height"), _RES_THUMB_MAX)
+        res.hits.append(SearchHit(
+            no=no,
+            resto=0 if no == tno else tno,
+            datetime_str=futaba_datetime(p.get("createdAt", "")),
+            email="sage" if p.get("sage") else "",
+            comment_html=_search_com_html(body),
+            comment_text=body,
+            image_url=img, thumb_url=th, image_name=name,
+            thumb_w=tw, thumb_h=thh,
+        ))
+    if unknown:
+        print(f"[AIMG] 検索: どのスレか分からないレス {unknown}件は出していません")
+    res.hits.sort(key=lambda h: h.no)
+    print(f"[AIMG] 検索 [{slug}] {kw!r} → {len(res.hits)}件（問い合わせ {asked}）")
+    return res
+
+
 def fetch_raw_thread_html(fetcher, board, no: int) -> Optional[str]:
     """ログ保存用: スレを取り直して、キャッシュの htm（ふたばの形）を返す"""
     slug = slug_of(board.base_url)
