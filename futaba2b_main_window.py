@@ -5657,8 +5657,9 @@ class MainWindow(QMainWindow):
         """設定メニューを開いた時、許可の状態（期限）を出す"""
         try:
             import futaba2b_aimg_post as _ap
-            if _ap.is_authorized():
-                exp = (_ap.credential_info().get("expiresAt") or "")[:10]
+            _slug = self._aimg_slug_now()
+            if _ap.is_authorized(_slug):
+                exp = (_ap.credential_info(_slug).get("expiresAt") or "")[:10]
                 self._act_aimg_auth.setText(f"あいもげの書き込みを許可し直す（ブラウザ）…　［許可済み・{exp} まで］")
                 self._act_aimg_revoke.setEnabled(True)
             else:
@@ -5667,9 +5668,21 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"[AIMG] メニューを整えられません: {e}")
 
+    def _aimg_slug_now(self) -> str:
+        """許可を頼む板: 前に出ている板があいもげの板ならその板、でなければ二次元裏"""
+        import futaba2b_aimg as _ag
+        try:
+            w = self._outer_tabs.currentWidget()
+            b = getattr(w, "_board", None) or self._current_board
+            if b is not None and _ag.is_aimg_board(b):
+                return _ag.slug_of(b.base_url)
+        except Exception:
+            pass
+        return "aimg"
+
     def _aimg_authorize(self):
         from futaba2b_dialogs import run_aimg_authorize
-        run_aimg_authorize(self, self._fetcher)
+        run_aimg_authorize(self, self._fetcher, slug=self._aimg_slug_now())
 
     def _aimg_revoke(self):
         r = QMessageBox.question(

@@ -1139,7 +1139,7 @@ def _tiff_ifd1_offset(tiff: bytes):
     return en, ifd0, next_pos, ifd1
 
 
-def run_aimg_authorize(parent, fetcher, ask: bool = True) -> bool:
+def run_aimg_authorize(parent, fetcher, ask: bool = True, slug: str = "aimg") -> bool:
     """あいもげの書き込みの許可（ブラウザで「許可」を押してもらう）。許可されたら True。
 
     許可の画面は、利用者がふだん使うブラウザで開く（あいもげのガイドの決まり。
@@ -1166,7 +1166,7 @@ def run_aimg_authorize(parent, fetcher, ask: bool = True) -> bool:
 
     def _run():
         try:
-            box["res"] = _ap.authorize(fetcher.session, urls.append, cancel)
+            box["res"] = _ap.authorize(fetcher.session, urls.append, cancel, slug=slug or "aimg")
         except Exception as e:
             box["res"] = (False, f"許可できませんでした: {e}")
 
@@ -1200,7 +1200,7 @@ def run_aimg_authorize(parent, fetcher, ask: bool = True) -> bool:
     dlg.close()
     ok, msg = box.get("res", (False, "やめました"))
     if ok:
-        exp = (_ap.credential_info().get("expiresAt") or "")[:10]
+        exp = (_ap.credential_info(slug).get("expiresAt") or "")[:10]
         QMessageBox.information(parent, "あいもげの書き込みの許可",
                                 "許可されました。あいもげに書き込めます。"
                                 + (f"\n（許可の期限: {exp}）" if exp else ""))
@@ -3012,8 +3012,9 @@ document.addEventListener('keydown',function(e){{
         # あいもげは、書き込む前にブラウザでの許可が要る（初めての時と21日ごと）
         try:
             import futaba2b_aimg as _ag, futaba2b_aimg_post as _ap
-            if _ag.is_aimg_board(self._board) and not _ap.is_authorized():
-                if not run_aimg_authorize(self, self._fetcher):
+            _slug = _ag.slug_of(getattr(self._board, "base_url", "") or "")
+            if _ag.is_aimg_board(self._board) and not _ap.is_authorized(_slug):
+                if not run_aimg_authorize(self, self._fetcher, slug=_slug):
                     self._btn_post.setEnabled(True)
                     return
         except ImportError:

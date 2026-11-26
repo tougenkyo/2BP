@@ -114,51 +114,107 @@ def _iso_ts(s: str) -> float:
     return dt.timestamp() if dt else 0.0
 
 
-def credential() -> str:
-    """使える資格（期限の5分前からは切れた物として扱う）。無ければ ""。"""
+# 許可（資格）は、許可を始めた時に指定した板ごとに持つ。
+# API は許可の手順にも板の指定（X-Board-Key）を求めるが、資格がその板だけで
+# 使える物か、どの板でも使える物かは書かれていない。どちらでも動くよう、
+#   ・書き込む板の資格があればそれ
+#   ・無ければ、持っている中でいちばん新しい資格を試す
+#   ・その板では使えないと断られたら、試した資格を消して、その板で許可し直してもらう
+# とする。
+
+def _creds(d: dict) -> dict:
+    """{slug: {credentialId, expiresAt, dpapi, t}}（v0.9.566 の1つだけの形も読む）"""
+    c = d.get("credentials")
+    if not isinstance(c, dict):
+        c = {}
+        old = d.get("credential")
+        if isinstance(old, dict) and old:
+            c["aimg"] = old
+    return c
+
+
+def _valid(ent: dict) -> bool:
+    return bool(ent) and _iso_ts(ent.get("expiresAt", "")) - 300 > time.time()
+
+
+def _pick(d: dict, slug: str) -> tuple:
+    """(資格を持っている板, その控え)。無ければ ("", {})"""
+    c = _creds(d)
+    if slug and _valid(c.get(slug) or {}):
+        return slug, c[slug]
+    others = sorted(((s, e) for s, e in c.items() if _valid(e)),
+                    key=lambda se: se[1].get("t", 0), reverse=True)
+    return others[0] if others else ("", {})
+
+
+def _decode(ent: dict) -> str:
+    blob = ent.get("dpapi")
+    if blob:
+        raw = _dpapi(base64.b64decode(blob), protect=False)
+        return raw.decode("utf-8") if raw else ""
+    return _mem_cred.get(ent.get("credentialId", ""), "")
+
+
+def credential_for(slug: str = "") -> tuple:
+    """(資格を持っている板, 資格)。期限の5分前からは切れた物として扱う。無ければ ("", "")"""
+    with _lock:
+        s, ent = _pick(_load(), slug)
+        tok = _decode(ent) if ent else ""
+        return (s, tok) if tok else ("", "")
+
+
+def credential(slug: str = "") -> str:
+    """使える資格（書き込む板の物、無ければ持っている中で新しい物）。無ければ ""。"""
+    return credential_for(slug)[1]
+
+
+def credential_info(slug: str = "") -> dict:
+    """{'expiresAt': ISO, 'credentialId': …, 'board': slug}（資格そのものは入れない）。無ければ {}"""
+    with _lock:
+        s, ent = _pick(_load(), slug)
+        if not ent:
+            return {}
+        return {"expiresAt": ent.get("expiresAt"), "credentialId": ent.get("credentialId"), "board": s}
+
+
+def is_authorized(slug: str = "") -> bool:
+    return bool(credential(slug))
+
+
+def _store_credential(cred: str, cred_id: str, expires: str, slug: str = "aimg") -> None:
     with _lock:
         d = _load()
-        c = d.get("credential") or {}
-        exp = _iso_ts(c.get("expiresAt", ""))
-        if not c or exp - 300 < time.time():
-            return ""
-        blob = c.get("dpapi")
-        if blob:
-            raw = _dpapi(base64.b64decode(blob), protect=False)
-            return raw.decode("utf-8") if raw else ""
-        m = _mem_cred.get(c.get("credentialId", ""))
-        return m or ""
-
-
-def credential_info() -> dict:
-    """{'expiresAt': ISO, 'credentialId': …}（資格そのものは入れない）。無ければ {}"""
-    with _lock:
-        c = _load().get("credential") or {}
-        return {k: c.get(k) for k in ("expiresAt", "credentialId")} if c else {}
-
-
-def is_authorized() -> bool:
-    return bool(credential())
-
-
-def _store_credential(cred: str, cred_id: str, expires: str) -> None:
-    with _lock:
-        d = _load()
-        ent = {"credentialId": cred_id, "expiresAt": expires}
+        ent = {"credentialId": cred_id, "expiresAt": expires, "t": time.time()}
         blob = _dpapi(cred.encode("utf-8"), protect=True)
         if blob:
             ent["dpapi"] = base64.b64encode(blob).decode("ascii")
         else:
             _mem_cred[cred_id] = cred      # 暗号化できない所では保存しない
-        d["credential"] = ent
+        c = _creds(d)
+        c[slug or "aimg"] = ent
+        d["credentials"] = c
+        d.pop("credential", None)
         _save(d)
 
 
-def clear_credential() -> None:
+def clear_credential(slug: Optional[str] = None) -> None:
+    """slug の資格を消す。None なら全部"""
     with _lock:
         d = _load()
-        if d.pop("credential", None) is not None:
-            _save(d)
+        c = _creds(d)
+        if slug is None:
+            c = {}
+        else:
+            c.pop(slug, None)
+        d["credentials"] = c
+        d.pop("credential", None)
+        _save(d)
+
+
+def stored_boards() -> list:
+    """資格を持っている板（切れた物も含む）"""
+    with _lock:
+        return list(_creds(_load()).keys())
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -218,11 +274,14 @@ _DONE_HTML = ("<!doctype html><meta charset='utf-8'><title>2BP</title>"
 
 
 def authorize(session, open_browser: Callable[[str], None],
-              cancel: Optional[threading.Event] = None, timeout: float = 600) -> tuple:
+              cancel: Optional[threading.Event] = None, timeout: float = 600,
+              slug: str = "aimg") -> tuple:
     """許可の手順を最後まで行う（裏のスレッドから呼ぶ）。(成功したか, 文)
 
     open_browser(url) は、利用者のふだんのブラウザで開く関数（アプリの中の画面では開かない）。
-    cancel が立ったら待つのをやめる。"""
+    cancel が立ったら待つのをやめる。slug は許可を頼む板（API は許可の手順にも板の指定
+    X-Board-Key を求める。v0.9.566 は付けておらず「400 板の指定が必要です」になっていた）。"""
+    slug = slug or "aimg"
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(
@@ -265,7 +324,8 @@ def authorize(session, open_browser: Callable[[str], None],
         try:
             r = _post_json(session, "/app-authorizations", {
                 "redirectUri": redirect, "installationId": installation_id(),
-                "state": state, "codeChallenge": challenge, "codeChallengeMethod": "S256"})
+                "state": state, "codeChallenge": challenge, "codeChallengeMethod": "S256"},
+                slug=slug)
         except Exception as e:
             return False, f"あいもげに繋がりませんでした: {e}"
         if r.status_code != 201:
@@ -288,7 +348,8 @@ def authorize(session, open_browser: Callable[[str], None],
                            else f"許可できませんでした（{err}）")
         try:
             r2 = _post_json(session, "/app-credentials", {
-                "redirectUri": redirect, "code": got["code"], "codeVerifier": verifier})
+                "redirectUri": redirect, "code": got["code"], "codeVerifier": verifier},
+                slug=slug)
         except Exception as e:
             return False, f"資格に替えられませんでした: {e}"
         if r2.status_code != 201:
@@ -297,8 +358,8 @@ def authorize(session, open_browser: Callable[[str], None],
         d = r2.json() or {}
         if not d.get("credential"):
             return False, "資格が受け取れませんでした"
-        _store_credential(d["credential"], d.get("credentialId", ""), d.get("expiresAt", ""))
-        print(f"[AIMG] 許可されました（期限 {d.get('expiresAt', '')}）")
+        _store_credential(d["credential"], d.get("credentialId", ""), d.get("expiresAt", ""), slug)
+        print(f"[AIMG] 許可されました（板 {slug}・期限 {d.get('expiresAt', '')}）")
         return True, "許可されました"
     finally:
         try:
@@ -308,12 +369,17 @@ def authorize(session, open_browser: Callable[[str], None],
 
 
 def revoke(session) -> tuple:
-    """連携を解除する（DELETE /app-credentials/current）。手元の資格は必ず消す。"""
-    tok = credential()
+    """連携を解除する（持っている資格それぞれに DELETE /app-credentials/current）。
+    手元の資格は必ず全部消す。"""
     msg = "連携を解除しました"
-    if tok:
+    for s in stored_boards():
+        with _lock:
+            ent = _creds(_load()).get(s) or {}
+            tok = _decode(ent) if _valid(ent) else ""
+        if not tok:
+            continue
         try:
-            r = _post_json(session, "/app-credentials/current", None, token=tok, method="DELETE")
+            r = _post_json(session, "/app-credentials/current", None, slug=s, token=tok, method="DELETE")
             if r.status_code not in (204, 200, 401, 422):
                 code, m = _err(r)
                 msg = f"手元の許可は消しました（あいもげ側の解除は失敗: {r.status_code} {m or code}）"
@@ -376,11 +442,23 @@ _POST_ERR_TEXT = {
 }
 
 
-def _post_error_text(r) -> str:
+_TOKEN_CODES = ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND", "TOKEN_INVALID")
+
+
+def _token_rejected(r, code: str, slug: str, cred_slug: str) -> str:
+    """資格を断られた時: 使った資格を消して、許可し直しを頼む文を返す（断られていなければ ""）"""
+    if code not in _TOKEN_CODES and r.status_code != 401:
+        return ""
+    clear_credential(cred_slug)
+    if cred_slug and cred_slug != slug:
+        return (f"他の板（{cred_slug}）で許可した資格は、この板（{slug}）では使えませんでした。\n"
+                "もう一度「書き込む」を押すと、この板で許可します。")
+    return _POST_ERR_TEXT.get(code) or "あいもげの許可が使えなくなりました。もう一度許可してください。"
+
+
+def _post_error_text(r, slug: str = "", cred_slug: str = "") -> str:
     code, msg = _err(r)
-    if code in ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND"):
-        clear_credential()
-    t = _POST_ERR_TEXT.get(code) or msg or code or (r.reason or "")
+    t = _token_rejected(r, code, slug, cred_slug) or _POST_ERR_TEXT.get(code) or msg or code or (r.reason or "")
     extra = ""
     if r.status_code == 429:
         ra = r.headers.get("Retry-After")
@@ -390,14 +468,14 @@ def _post_error_text(r) -> str:
 
 
 def _upload(session, slug: str, tok: str, data: bytes, name: str, mime: str,
-            source: str = "file") -> tuple:
+            source: str = "file", cred_slug: str = "") -> tuple:
     """添付を上げる。(attachmentId, エラー文)"""
     sha = hashlib.sha256(data).hexdigest()
     r = _post_json(session, "/attachments/presign", {
         "sha256": sha, "mime": mime, "sizeBytes": len(data),
         "fileName": name[:255], "source": source}, slug=slug, token=tok)
     if r.status_code != 200:
-        return "", "添付を受け付けてもらえませんでした: " + _post_error_text(r)
+        return "", "添付を受け付けてもらえませんでした: " + _post_error_text(r, slug, cred_slug)
     d = r.json() or {}
     aid = d.get("attachmentId") or ""
     up = d.get("uploadUrl")
@@ -439,7 +517,7 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
          info: Optional[dict] = None) -> tuple:
     """FutabaFetcher.post_res と同じ約束で (成功したか, 文, No) を返す。"""
     slug = G.slug_of(board.base_url)
-    tok = credential()
+    cred_slug, tok = credential_for(slug)
     if not tok:
         if info is not None:
             info["need_auth"] = True
@@ -481,7 +559,7 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
             return False, "確認の問題が解けませんでした", 0
         ids = []
         for data, name, mime, src in files:
-            aid, e = _upload(s, slug, tok, data, name, mime, src)
+            aid, e = _upload(s, slug, tok, data, name, mime, src, cred_slug)
             if not aid:
                 return False, e, 0
             ids.append(aid)
@@ -505,7 +583,7 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         if r.status_code in (400, 401, 403, 404, 422):
             _forget_request(key)      # 受け付けられなかった。直して送る時は新しい書き込み
         print(f"[AIMG] 書き込み 失敗 {r.status_code}")
-        return False, "書き込めませんでした: " + _post_error_text(r), 0
+        return False, "書き込めませんでした: " + _post_error_text(r, slug, cred_slug), 0
     d = r.json() or {}
     _forget_request(key)
     tid = d.get("threadId") or tid
@@ -528,13 +606,13 @@ _REACT_ERR_TEXT = {
 }
 
 
-def _react_error(r) -> str:
+def _react_error(r, slug: str = "", cred_slug: str = "") -> str:
     code, msg = _err(r)
     if r.status_code == 409:
         return msg or "もう押してあるか、自分の書き込みです"
-    if code in ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND"):
-        clear_credential()
-        return _POST_ERR_TEXT[code]
+    t = _token_rejected(r, code, slug, cred_slug)
+    if t:
+        return t
     return _REACT_ERR_TEXT.get(code) or msg or f"{r.status_code} {code}"
 
 
@@ -545,7 +623,7 @@ def _delete_key_of(fetcher) -> str:
 def react(fetcher, board, no: int, kind: str) -> tuple:
     """そうだね（kind="up"）・del（"del"）。(成功したか, 文, そうだね数 or -1)"""
     slug = G.slug_of(board.base_url)
-    tok = credential()
+    cred_slug, tok = credential_for(slug)
     if not tok:
         return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）", -1
     ref = G.post_ref(fetcher, slug, int(no))
@@ -558,7 +636,7 @@ def react(fetcher, board, no: int, kind: str) -> tuple:
     except Exception as e:
         return False, f"送れませんでした: {e}", -1
     if r.status_code != 200:
-        return False, _react_error(r), -1
+        return False, _react_error(r, slug, cred_slug), -1
     cnt = -1
     if kind == "up":
         try:
@@ -576,7 +654,7 @@ def delete_post(fetcher, board, no: int, pwd: str, onlyimg: bool = False) -> tup
     if onlyimg:
         return False, "あいもげでは、画像だけを消すことはできません"
     slug = G.slug_of(board.base_url)
-    tok = credential()
+    cred_slug, tok = credential_for(slug)
     if not tok:
         return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）"
     ref = G.post_ref(fetcher, slug, int(no))
@@ -591,8 +669,8 @@ def delete_post(fetcher, board, no: int, pwd: str, onlyimg: bool = False) -> tup
         code, msg = _err(r)
         if r.status_code == 403:
             return False, "削除キーが違います"
-        if code in ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND"):
-            clear_credential()
-            return False, _POST_ERR_TEXT[code]
+        t = _token_rejected(r, code, slug, cred_slug)
+        if t:
+            return False, t
         return False, msg or f"{r.status_code} {code}"
     return True, "登録しました"
