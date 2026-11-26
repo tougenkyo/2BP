@@ -1139,6 +1139,76 @@ def _tiff_ifd1_offset(tiff: bytes):
     return en, ifd0, next_pos, ifd1
 
 
+def run_aimg_authorize(parent, fetcher, ask: bool = True) -> bool:
+    """あいもげの書き込みの許可（ブラウザで「許可」を押してもらう）。許可されたら True。
+
+    許可の画面は、利用者がふだん使うブラウザで開く（あいもげのガイドの決まり。
+    2BP の中の画面では開かない）。待つ間は「やめる」で止められる。"""
+    import futaba2b_aimg_post as _ap
+    from PySide6.QtWidgets import QProgressDialog
+    from PySide6.QtCore import QEventLoop, QUrl
+    from PySide6.QtGui import QDesktopServices
+    if ask:
+        r = QMessageBox.question(
+            parent, "あいもげの書き込みの許可",
+            _ap.NEED_AUTH + "\n\n"
+            "ふだん使っているブラウザで、あいもげの許可の画面を開きます。\n"
+            "そこで「許可」を押すと、2BP で書き込めるようになります。\n"
+            "（運営への登録や申請は要りません。許可は最長21日で切れます）\n\n"
+            "開きますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if r != QMessageBox.StandardButton.Yes:
+            return False
+    cancel = threading.Event()
+    box: dict = {}
+    urls: list = []
+
+    def _run():
+        try:
+            box["res"] = _ap.authorize(fetcher.session, urls.append, cancel)
+        except Exception as e:
+            box["res"] = (False, f"許可できませんでした: {e}")
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    dlg = QProgressDialog(
+        "ブラウザに出た、あいもげの画面で「許可」を押してください。\n"
+        "（許可の画面は10分で期限が切れます）", "やめる", 0, 0, parent)
+    dlg.setWindowTitle("あいもげの書き込みの許可")
+    dlg.setWindowModality(Qt.WindowModality.WindowModal)
+    dlg.setMinimumDuration(0)
+    dlg.canceled.connect(cancel.set)
+    dlg.show()
+    loop = QEventLoop()
+
+    def _tick():
+        while urls:
+            QDesktopServices.openUrl(QUrl(urls.pop(0)))
+        if not th.is_alive():
+            loop.quit()
+
+    tm = QTimer()
+    tm.timeout.connect(_tick)
+    tm.start(150)
+    loop.exec()
+    tm.stop()
+    try:
+        dlg.canceled.disconnect()
+    except Exception:
+        pass
+    dlg.close()
+    ok, msg = box.get("res", (False, "やめました"))
+    if ok:
+        exp = (_ap.credential_info().get("expiresAt") or "")[:10]
+        QMessageBox.information(parent, "あいもげの書き込みの許可",
+                                "許可されました。あいもげに書き込めます。"
+                                + (f"\n（許可の期限: {exp}）" if exp else ""))
+    elif msg != "やめました":
+        QMessageBox.warning(parent, "あいもげの書き込みの許可", msg)
+    return ok
+
+
 def jpeg_has_embedded_thumbnail(data: bytes) -> bool:
     """EXIF IFD1 に JPEGInterchangeFormat(0x0201) 付きサムネがあるか。"""
     app1 = _find_exif_app1(data)
@@ -2939,6 +3009,15 @@ document.addEventListener('keydown',function(e){{
         name, mail, sub, key, img = (
             self._name.text(), self._mail.text(),
             self._sub.text(), self._key.text(), self._img_path)
+        # あいもげは、書き込む前にブラウザでの許可が要る（初めての時と21日ごと）
+        try:
+            import futaba2b_aimg as _ag, futaba2b_aimg_post as _ap
+            if _ag.is_aimg_board(self._board) and not _ap.is_authorized():
+                if not run_aimg_authorize(self, self._fetcher):
+                    self._btn_post.setEnabled(True)
+                    return
+        except ImportError:
+            pass
         # ③ jpg の EXIF 埋め込みサムネイルを削除して投稿（チェックON時のみ）。
         # 元画像は書き換えず、削除済みの一時ファイルを作ってそれを投稿する。
         _strip_tmp = None

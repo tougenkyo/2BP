@@ -158,6 +158,7 @@ def _fix_saved_res_idip(res) -> None:
 
 from futaba2b_const import UA, BBSMENU_URL, FUTABA_ERROR_PATTERNS, SEC_CH_UA, SEC_CH_UA_MOBILE, SEC_CH_UA_PLATFORM
 import futaba2b_aimg as _aimg   # あいもげ（nijiurachan.net）の板はこちらで扱う
+import futaba2b_aimg_post as _aimg_post
 from futaba2b_models import (
     BoardCategory, BoardInfo, CatalogEntry, ResData, ThreadData,
     SearchHit, SearchResult,
@@ -1873,7 +1874,9 @@ class FutabaFetcher:
         として baseform に入れて送っている（js=on / scsz / pthb / pthc は
         fetch_post_form が既に埋めている）。"""
         if _aimg.is_aimg_board(board):
-            return False, _aimg.NOT_YET_POST, 0
+            return _aimg_post.post(self, board, resto, comment, email=email,
+                                   image_path=image_path, delete_key=delete_key,
+                                   oekaki_b64=oekaki_b64, info=info)
         # ── 添付ファイルの実在チェック ──
         # 添付を指定しているのに実体が無い状態でそのまま送ると、本文だけが
         # 投稿されて「画像が貼れていない」レスになる（従来は黙って本文のみ送信
@@ -3068,7 +3071,7 @@ class FutabaFetcher:
                    thread_url: str = "") -> tuple[bool, str]:
         """記事削除 (usrdel mode) – Referer はスレッドURL"""
         if _aimg.is_aimg_board(board):
-            return False, _aimg.NOT_YET_POST
+            return _aimg_post.delete_post(self, board, no, pwd, onlyimg)
         import urllib.parse as _up
         onlyimgdel = "on" if onlyimg else ""
         safe_pwd   = _up.quote(pwd, safe="")
@@ -3099,7 +3102,8 @@ class FutabaFetcher:
                    thread_url: str = "") -> tuple[bool, str]:
         """削除依頼を board と同じサーバーの /del.php に送信"""
         if _aimg.is_aimg_board(board):
-            return False, _aimg.NOT_YET_POST
+            ok, msg, _c = _aimg_post.react(self, board, no, "del")
+            return ok, msg
         import urllib.parse as _up
         parsed  = _up.urlparse(board.url)
         host    = parsed.hostname or ""
@@ -3129,8 +3133,12 @@ class FutabaFetcher:
         GET /sd.php?{board_code}.{res_no}
         """
         if _aimg.is_aimg_board(board):
-            print("[AIMG] そうだねはまだ送れません")
-            return -1
+            ok, msg, cnt = _aimg_post.react(self, board, res_no, "up")
+            # 送れなかった訳（あいもげは条件がある）を画面で知らせるために残す
+            self.last_sodane_error = "" if ok else msg
+            if not ok:
+                print(f"[AIMG] そうだね: {msg}")
+            return cnt if ok else -1
         parsed = urllib.parse.urlparse(board.url)
         hostname = parsed.hostname or ""
         board_code = parsed.path.split("/")[1] if parsed.path else ""

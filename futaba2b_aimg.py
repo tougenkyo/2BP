@@ -501,7 +501,8 @@ def build_thread_html(data: dict, board, no: int, now: float,
                 out.append('<script>if(document.getElementById("contdisp")!=null)'
                            '{document.getElementById("contdisp").style.color="#ff0000"};</script>')
     out.append("</head><body>")
-    out.append(f'<div class="thre" data-res="{no}" data-tid="{data.get("id", "")}">')
+    out.append(f'<div class="thre" data-res="{no}" data-tid="{data.get("id", "")}" '
+               f'data-pid="{op.get("id", "")}">')
     out.append(_media_html(op, slug, _OP_THUMB_MAX))
     out.append(_info_html(op, no, show_id))
     out.append(body_to_blockquote(op.get("body", ""), _extra_lines(op)))
@@ -537,6 +538,64 @@ def build_thread_html(data: dict, board, no: int, now: float,
         out.append('<input type="file" name="upfile">')
     out.append("</form></body></html>\n")
     return "".join(out)
+
+
+# ── レスの No → あいもげの書き込み（そうだね・del・削除で使う）────────────
+# そうだね等は「投稿の UUID」で送る。2BP からは板と No しか渡ってこないので、
+# 作った htm（data-pid / data-seq / No.）から引けるようにしておく。
+
+_refs_lock = threading.Lock()
+_refs: dict = {}              # (slug, No) → (投稿のUUID, スレのUUID, seq)
+_REFS_MAX = 60000
+_THRE_RE = re.compile(r'<div class="thre" data-res="(\d+)" data-tid="([^"]*)"(?: data-pid="([^"]*)")?')
+_ROWREF_RE = re.compile(r'data-seq="(\d+)" data-pid="([^"]*)".*?<span class="cno">No\.(\d+)</span>')
+
+
+def index_refs(slug: str, html: str) -> None:
+    """作った htm から (No → 投稿・スレ・seq) を覚える"""
+    m = _THRE_RE.search(html or "")
+    if not m or not m.group(2):
+        return
+    tid = m.group(2)
+    with _refs_lock:
+        if m.group(3):
+            _refs[(slug, int(m.group(1)))] = (m.group(3), tid, 0)
+        for r in _ROWREF_RE.finditer(html):
+            if r.group(2):
+                _refs[(slug, int(r.group(3)))] = (r.group(2), tid, int(r.group(1)))
+        if len(_refs) > _REFS_MAX:
+            for k in list(_refs.keys())[:len(_refs) - _REFS_MAX]:
+                del _refs[k]
+
+
+def _index_posts(slug: str, tid: str, posts) -> None:
+    with _refs_lock:
+        for p in posts:
+            n = _post_no(p)
+            if n and p.get("id"):
+                _refs[(slug, n)] = (p["id"], tid, int(p.get("seq") or 0))
+
+
+def post_ref(fetcher, slug: str, no: int):
+    """(投稿のUUID, スレのUUID, seq)。覚えていなければ手元の控えの htm から探す"""
+    with _refs_lock:
+        ref = _refs.get((slug, int(no)))
+    if ref:
+        return ref
+    # 控えの htm を探す（このレスを含むスレ）。まずスレ本文の No として
+    try:
+        base = fetcher._cache_path(thread_url(slug, 1)).parent
+        cands = sorted(base.glob("*.htm"), key=lambda p: p.stat().st_mtime, reverse=True)[:200]
+        pat = f"No.{int(no)}</span>"
+        for p in cands:
+            t = p.read_text(encoding="utf-8", errors="replace")
+            if pat in t:
+                index_refs(slug, t)
+                break
+    except Exception as e:
+        print(f"[AIMG] 控えから書き込みを探せません: {e}")
+    with _refs_lock:
+        return _refs.get((slug, int(no)))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -670,6 +729,7 @@ def fetch_thread(fetcher, board, no: int):
     def _from_cache(err: str):
         cached = fetcher._load_thread_cache(url)
         if cached:
+            index_refs(slug, cached)
             th = fetcher._parse_thread(cached, board, no, url)
             fetcher._apply_sodane_sidecar(url, th)
             th.is_cached = True
@@ -698,6 +758,7 @@ def fetch_thread(fetcher, board, no: int):
     html = build_thread_html(data, board, no, now, old_html=old)
     fetcher._save_thread_cache(url, html)
     fetcher._clear_diff_sidecar(url)
+    index_refs(slug, html)
     th = fetcher._parse_thread(html, board, no, url)
     th.last_updated = now_str
     th.received_count = len(th.res_list)
@@ -729,10 +790,12 @@ def _fill_life(result: dict, d: dict, now: float) -> None:
         exp is not None and not d.get("isPermanent") and exp.timestamp() <= now)
 
 
-def _posts_to_res(fetcher, board, posts: list, show_id: bool) -> list:
+def _posts_to_res(fetcher, board, posts: list, show_id: bool, tid: str = "") -> list:
     """新しいレス（API の形）→ [ResData]。htm の1行を作ってふたばと同じ読み方で読む"""
     from bs4 import BeautifulSoup
     slug = slug_of(board.base_url)
+    if tid:
+        _index_posts(slug, tid, posts)    # そうだね等で使う（No → 投稿の UUID）
     out = []
     for p in posts:
         if not _post_no(p):
@@ -770,7 +833,7 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
         result["rsc"] = max(seq_no) if seq_no else 0
         show_id = bool(d.get("forceDisplayId"))
         new_posts = [p for p in (d.get("posts") or []) if _post_no(p) >= start_no]
-        result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id)
+        result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id, uid)
         return result
 
     try:
@@ -839,7 +902,7 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
     result["sd"] = sd
     result["rsc"] = max_seq
     new_posts.sort(key=lambda p: int(p.get("seq") or 0))
-    result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id)
+    result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id, uid)
     return result
 
 
@@ -872,7 +935,3 @@ def resolve_web_thread(fetcher, url: str) -> str:
         return ""
     remember_ids(slug, [(no, uid)])
     return thread_url(slug, no)
-
-
-NOT_YET_POST = ("あいもげへの書き込み・削除・そうだねは、まだ 2BP からはできません。\n"
-                "（あいもげのサイトで行ってください）")

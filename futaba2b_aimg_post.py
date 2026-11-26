@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""futaba2b_aimg_post.py  ─  あいもげ（nijiurachan.net）への書き込み・そうだね・del・削除
+
+あいもげの「外部アプリ開発者向けガイド」の手順どおりに作る。
+
+  許可   POST /app-authorizations（戻り先は PC の中で待ち受ける http://127.0.0.1:{port}/callback・
+         PKCE S256）→ 返った authorizationUrl を利用者のふだんのブラウザで開く →
+         利用者が「許可」を押すと戻り先へ code が来る → POST /app-credentials で資格に替える。
+         資格は最長21日。更新用のトークンは無いので、切れたら許可からやり直す。
+         資格は Windows の保護（DPAPI・今のユーザーだけが戻せる）で暗号化して
+         data/aimg_auth.json に置く。ログ・URL には出さない。
+  書き込み GET /altcha の問題を解いて（SHA-256 の総当たり）、添付があれば
+         POST /attachments/presign → 返った uploadUrl へ PUT。それから
+         POST /threads/{スレのUUID}/posts（スレ立ては POST /threads/{板}）。
+         requestId（UUID）を付ける。あいもげは「同じ requestId・同じ内容」を同じ書き込みと
+         見なすので、通信が切れた時に利用者が同じ内容でもう一度押しても二重にならないよう、
+         同じ内容の間は同じ requestId を使い回す。自動で送り直すことはしない。
+  そうだね・del  PUT /posts/{投稿のUUID}/reactions/up|del（削除キーが要る）
+  削除   DELETE /posts/{投稿のUUID}（削除キー）
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Callable, Optional
+
+import futaba2b_aimg as G
+
+AUTH_FILE = Path("data/aimg_auth.json")
+_lock = threading.Lock()
+
+NEED_AUTH = ("あいもげに書き込むには、2BP をブラウザで許可する必要があります"
+             "（初めての時と、21日ごと）。")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 資格の保管（Windows の DPAPI）
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _dpapi(data: bytes, protect: bool) -> Optional[bytes]:
+    """今のユーザーだけが戻せる形に暗号化する／戻す。Windows 以外・失敗は None"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        buf = ctypes.create_string_buffer(data, len(data))
+        src = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        dst = BLOB()
+        crypt32 = ctypes.windll.crypt32
+        fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+        ok = fn(ctypes.byref(src), None, None, None, None, 0x1, ctypes.byref(dst))  # UI_FORBIDDEN
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(dst.pbData, dst.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(dst.pbData)
+    except Exception as e:
+        print(f"[AIMG] 資格の暗号化ができません: {type(e).__name__}")
+        return None
+
+
+def _load() -> dict:
+    try:
+        d = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save(d: dict) -> None:
+    try:
+        AUTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = AUTH_FILE.with_name(AUTH_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(AUTH_FILE)
+    except Exception as e:
+        print(f"[AIMG] 許可の控えを書けません: {e}")
+
+
+_mem_cred: dict = {}     # DPAPI が使えない時は、起動している間だけ持つ
+
+
+def installation_id() -> str:
+    """この PC の 2BP の印（初めての時に乱数の UUID を作って保存。他と共有しない）"""
+    with _lock:
+        d = _load()
+        iid = d.get("installationId")
+        if not iid:
+            iid = str(uuid.uuid4())
+            d["installationId"] = iid
+            _save(d)
+        return iid
+
+
+def _iso_ts(s: str) -> float:
+    dt = G._parse_iso(s or "")
+    return dt.timestamp() if dt else 0.0
+
+
+def credential() -> str:
+    """使える資格（期限の5分前からは切れた物として扱う）。無ければ ""。"""
+    with _lock:
+        d = _load()
+        c = d.get("credential") or {}
+        exp = _iso_ts(c.get("expiresAt", ""))
+        if not c or exp - 300 < time.time():
+            return ""
+        blob = c.get("dpapi")
+        if blob:
+            raw = _dpapi(base64.b64decode(blob), protect=False)
+            return raw.decode("utf-8") if raw else ""
+        m = _mem_cred.get(c.get("credentialId", ""))
+        return m or ""
+
+
+def credential_info() -> dict:
+    """{'expiresAt': ISO, 'credentialId': …}（資格そのものは入れない）。無ければ {}"""
+    with _lock:
+        c = _load().get("credential") or {}
+        return {k: c.get(k) for k in ("expiresAt", "credentialId")} if c else {}
+
+
+def is_authorized() -> bool:
+    return bool(credential())
+
+
+def _store_credential(cred: str, cred_id: str, expires: str) -> None:
+    with _lock:
+        d = _load()
+        ent = {"credentialId": cred_id, "expiresAt": expires}
+        blob = _dpapi(cred.encode("utf-8"), protect=True)
+        if blob:
+            ent["dpapi"] = base64.b64encode(blob).decode("ascii")
+        else:
+            _mem_cred[cred_id] = cred      # 暗号化できない所では保存しない
+        d["credential"] = ent
+        _save(d)
+
+
+def clear_credential() -> None:
+    with _lock:
+        d = _load()
+        if d.pop("credential", None) is not None:
+            _save(d)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 通信
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _headers(slug: str = "", token: str = "", delete_key: str = "", json_body=False) -> dict:
+    h = G.api_headers(slug)
+    if token:
+        h["x-aimg-token"] = token
+    if delete_key:
+        h["x-aimg-delete-key"] = urllib.parse.quote(delete_key, safe="")
+    if json_body:
+        h["Content-Type"] = "application/json"
+    h["Origin"] = None
+    return h
+
+
+def _err(r) -> tuple:
+    """(code, 人向けの文)"""
+    code = msg = ""
+    try:
+        e = (r.json() or {}).get("error") or {}
+        code = e.get("code") or ""
+        msg = e.get("message") or ""
+    except Exception:
+        pass
+    return code, msg
+
+
+_AUTH_ERR_TEXT = {
+    "AUTHORIZATION_INVALID": "許可の結果が合いませんでした。もう一度やり直してください。",
+    "AUTHORIZATION_EXPIRED": "許可の画面の期限が切れました。もう一度やり直してください。",
+    "AUTHORIZATION_CONSUMED": "この許可はもう使われています。もう一度やり直してください。",
+    "AUTHORIZATION_RATE_LIMITED": "許可の回数の制限に当たりました。少し待ってからやり直してください。",
+    "APP_AUTH_DISABLED": "あいもげの運営が、外部アプリの許可を一時的に止めています。",
+    "TOKEN_EXPIRED": "許可したブラウザ側の期限が切れました。もう一度許可してください。",
+}
+
+
+def _post_json(session, path: str, body: dict, slug: str = "", token: str = "",
+               delete_key: str = "", timeout: float = 30, method: str = "POST"):
+    """POST/PUT/DELETE を1回だけ送る（自動で送り直さない）"""
+    url = G.API + path
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    return session.request(method, url, data=data, timeout=timeout,
+                           headers=_headers(slug, token, delete_key, json_body=data is not None))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 許可
+# ══════════════════════════════════════════════════════════════════════════════
+
+_DONE_HTML = ("<!doctype html><meta charset='utf-8'><title>2BP</title>"
+              "<body style='font-family:sans-serif;padding:2em'>"
+              "<h2>{0}</h2><p>このページは閉じて、2BP に戻ってください。</p></body>")
+
+
+def authorize(session, open_browser: Callable[[str], None],
+              cancel: Optional[threading.Event] = None, timeout: float = 600) -> tuple:
+    """許可の手順を最後まで行う（裏のスレッドから呼ぶ）。(成功したか, 文)
+
+    open_browser(url) は、利用者のふだんのブラウザで開く関数（アプリの中の画面では開かない）。
+    cancel が立ったら待つのをやめる。"""
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    got: dict = {}
+    done = threading.Event()
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            p = urllib.parse.urlparse(self.path)
+            if p.path != "/callback":
+                self.send_response(404); self.end_headers(); return
+            q = urllib.parse.parse_qs(p.query)
+            if (q.get("state") or [""])[0] != state:
+                # 別の（古い）許可の結果。使わない
+                self.send_response(400); self.end_headers(); return
+            got.update({k: v[0] for k, v in q.items()})
+            ok = "code" in got
+            page = _DONE_HTML.format("2BP を許可しました" if ok else "許可しませんでした")
+            body = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            done.set()
+
+        def log_message(self, *a):
+            pass       # code をログに残さない
+
+    try:
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+    except OSError as e:
+        return False, f"受け取り口を開けませんでした: {e}"
+    port = srv.server_address[1]
+    redirect = f"http://127.0.0.1:{port}/callback"
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.3}, daemon=True)
+    th.start()
+    try:
+        try:
+            r = _post_json(session, "/app-authorizations", {
+                "redirectUri": redirect, "installationId": installation_id(),
+                "state": state, "codeChallenge": challenge, "codeChallengeMethod": "S256"})
+        except Exception as e:
+            return False, f"あいもげに繋がりませんでした: {e}"
+        if r.status_code != 201:
+            code, msg = _err(r)
+            return False, _AUTH_ERR_TEXT.get(code) or f"許可を始められませんでした（{r.status_code} {msg or code}）"
+        auth_url = (r.json() or {}).get("authorizationUrl") or ""
+        if not auth_url.startswith("https://"):
+            return False, "許可の画面の URL が受け取れませんでした"
+        print("[AIMG] 許可の画面をブラウザで開きます")
+        open_browser(auth_url)
+        end = time.monotonic() + timeout
+        while not done.wait(0.3):
+            if cancel is not None and cancel.is_set():
+                return False, "やめました"
+            if time.monotonic() > end:
+                return False, "待っている間に許可の画面の期限（10分）が切れました"
+        if "code" not in got:
+            err = got.get("error", "")
+            return False, ("許可しませんでした" if err in ("access_denied", "cancelled")
+                           else f"許可できませんでした（{err}）")
+        try:
+            r2 = _post_json(session, "/app-credentials", {
+                "redirectUri": redirect, "code": got["code"], "codeVerifier": verifier})
+        except Exception as e:
+            return False, f"資格に替えられませんでした: {e}"
+        if r2.status_code != 201:
+            code, msg = _err(r2)
+            return False, _AUTH_ERR_TEXT.get(code) or f"資格に替えられませんでした（{r2.status_code} {msg or code}）"
+        d = r2.json() or {}
+        if not d.get("credential"):
+            return False, "資格が受け取れませんでした"
+        _store_credential(d["credential"], d.get("credentialId", ""), d.get("expiresAt", ""))
+        print(f"[AIMG] 許可されました（期限 {d.get('expiresAt', '')}）")
+        return True, "許可されました"
+    finally:
+        try:
+            srv.shutdown(); srv.server_close()
+        except Exception:
+            pass
+
+
+def revoke(session) -> tuple:
+    """連携を解除する（DELETE /app-credentials/current）。手元の資格は必ず消す。"""
+    tok = credential()
+    msg = "連携を解除しました"
+    if tok:
+        try:
+            r = _post_json(session, "/app-credentials/current", None, token=tok, method="DELETE")
+            if r.status_code not in (204, 200, 401, 422):
+                code, m = _err(r)
+                msg = f"手元の許可は消しました（あいもげ側の解除は失敗: {r.status_code} {m or code}）"
+        except Exception as e:
+            msg = f"手元の許可は消しました（あいもげに繋がりませんでした: {e}）"
+    clear_credential()
+    return True, msg
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Altcha
+# ══════════════════════════════════════════════════════════════════════════════
+
+def solve_altcha(ch: dict) -> Optional[str]:
+    """問題 {algorithm, challenge, maxnumber, salt, signature} → 投稿に付ける答え（base64）"""
+    if (ch.get("algorithm") or "").upper() != "SHA-256":
+        return None
+    salt = ch.get("salt") or ""
+    target = (ch.get("challenge") or "").lower()
+    mx = int(ch.get("maxnumber") or 1000000)
+    t0 = time.perf_counter()
+    for n in range(mx + 1):
+        if hashlib.sha256(f"{salt}{n}".encode()).hexdigest() == target:
+            payload = {"algorithm": "SHA-256", "challenge": ch["challenge"], "number": n,
+                       "salt": salt, "signature": ch.get("signature", ""),
+                       "took": int((time.perf_counter() - t0) * 1000)}
+            return base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 書き込み
+# ══════════════════════════════════════════════════════════════════════════════
+
+# 同じ内容の書き込みには同じ requestId を使う（利用者が押し直した時に二重にしないため）
+_req_lock = threading.Lock()
+_req_last: dict = {}          # {"key": …, "id": …, "t": …}
+_REQ_KEEP_SEC = 30 * 60
+
+
+def _request_id_for(key: str) -> str:
+    with _req_lock:
+        if _req_last.get("key") == key and time.time() - _req_last.get("t", 0) < _REQ_KEEP_SEC:
+            return _req_last["id"]
+        rid = str(uuid.uuid4())
+        _req_last.update(key=key, id=rid, t=time.time())
+        return rid
+
+
+def _forget_request(key: str) -> None:
+    with _req_lock:
+        if _req_last.get("key") == key:
+            _req_last.clear()
+
+
+_POST_ERR_TEXT = {
+    "TOKEN_EXPIRED": "あいもげの許可の期限が切れました。もう一度許可してください。",
+    "TOKEN_NOT_FOUND": "あいもげの許可が切れたか、解除されています。もう一度許可してください。",
+    "APP_AUTH_DISABLED": "あいもげの運営が、外部アプリからの書き込みを一時的に止めています。",
+}
+
+
+def _post_error_text(r) -> str:
+    code, msg = _err(r)
+    if code in ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND"):
+        clear_credential()
+    t = _POST_ERR_TEXT.get(code) or msg or code or (r.reason or "")
+    extra = ""
+    if r.status_code == 429:
+        ra = r.headers.get("Retry-After")
+        if ra:
+            extra = f"（{ra}秒待ってください）"
+    return f"{t}{extra}\n（あいもげ: {r.status_code} {code}）"
+
+
+def _upload(session, slug: str, tok: str, data: bytes, name: str, mime: str,
+            source: str = "file") -> tuple:
+    """添付を上げる。(attachmentId, エラー文)"""
+    sha = hashlib.sha256(data).hexdigest()
+    r = _post_json(session, "/attachments/presign", {
+        "sha256": sha, "mime": mime, "sizeBytes": len(data),
+        "fileName": name[:255], "source": source}, slug=slug, token=tok)
+    if r.status_code != 200:
+        return "", "添付を受け付けてもらえませんでした: " + _post_error_text(r)
+    d = r.json() or {}
+    aid = d.get("attachmentId") or ""
+    up = d.get("uploadUrl")
+    if up:
+        # 置き場へ直接上げる（掲示板の資格は付けない）
+        r2 = session.put(up, data=data, timeout=120,
+                         headers={"Content-Type": mime, "Referer": None, "Origin": None,
+                                  "Upgrade-Insecure-Requests": None})
+        if not (200 <= r2.status_code < 300):
+            return "", f"添付を上げられませんでした（{r2.status_code}）"
+    return aid, ""
+
+
+def _seq_of(p: dict) -> int:
+    """スレの中の順番。スレ本文は 0（`or` で既定値にすると 0 が消えるので使わない）"""
+    v = p.get("seq")
+    try:
+        return int(v) if v is not None else -1
+    except (TypeError, ValueError):
+        return -1
+
+
+def _find_no(fetcher, slug: str, tid: str, seq: int) -> int:
+    """スレの中の順番（seq）→ 通し番号（No）。書き込みの応答には No が無いので読んで調べる"""
+    for _ in range(3):
+        try:
+            ch, _r, _e = G._get_json(fetcher.session, f"/threads/{tid}/chunks/{seq // 100}", slug, 20)
+            for p in ch or []:
+                if _seq_of(p) == seq and G._post_no(p):
+                    return G._post_no(p)
+        except Exception:
+            pass
+        time.sleep(1.0)
+    return 0
+
+
+def post(fetcher, board, resto: int, comment: str, email: str = "",
+         image_path: str = "", delete_key: str = "", oekaki_b64: str = "",
+         info: Optional[dict] = None) -> tuple:
+    """FutabaFetcher.post_res と同じ約束で (成功したか, 文, No) を返す。"""
+    slug = G.slug_of(board.base_url)
+    tok = credential()
+    if not tok:
+        if info is not None:
+            info["need_auth"] = True
+        return False, NEED_AUTH + "\nもう一度「書き込む」を押すと、許可の画面を開きます。", 0
+    body = (comment or "").replace("\r\n", "\n")
+    if len(body) > 4000:
+        return False, f"本文が長すぎます（{len(body)}字。あいもげは4000字まで）", 0
+    dkey = (delete_key or getattr(getattr(fetcher, "_settings", None), "delete_key", "") or "")[:64]
+    if not dkey:
+        return False, "削除キーが空です（あいもげは削除キーが要ります）", 0
+    files = []
+    if image_path:
+        p = Path(image_path)
+        if not p.exists():
+            return False, f"添付ファイルが見つかりません。投稿は行いませんでした。\n{image_path}", 0
+        files.append((p.read_bytes(), p.name, fetcher._guess_mime(str(p)), "file"))
+    if oekaki_b64:
+        files.append((base64.b64decode(oekaki_b64), "oekaki.png", "image/png", "oekaki"))
+    for data, name, _m, _s in files:
+        if len(data) > 20 * 1024 * 1024:
+            return False, f"添付が大きすぎます（{len(data) // 1024:,}KB。あいもげは20MBまで）", 0
+    sage = "sage" in (email or "").lower()
+    key = json.dumps([slug, int(resto or 0), body, sage, dkey,
+                      [hashlib.sha256(f[0]).hexdigest() for f in files]], ensure_ascii=False)
+    rid = _request_id_for(key)
+    tid = ""
+    if resto:
+        tid = G._resolve_uuid(fetcher, slug, int(resto))
+        if not tid:
+            return False, "このスレはもう板にありません（落ちたか、見つかりません）", 0
+    s = fetcher.session
+    try:
+        # 問題を解く（投稿ごとに新しい物）
+        ch, _r, err = G._get_json(s, "/altcha", slug, 20)
+        if not ch:
+            return False, f"確認の問題を受け取れませんでした（{err}）", 0
+        alt = solve_altcha(ch)
+        if not alt:
+            return False, "確認の問題が解けませんでした", 0
+        ids = []
+        for data, name, mime, src in files:
+            aid, e = _upload(s, slug, tok, data, name, mime, src)
+            if not aid:
+                return False, e, 0
+            ids.append(aid)
+        req = {"requestId": rid, "body": body, "altcha": alt, "deleteKey": dkey}
+        if ids:
+            req["attachmentIds"] = ids
+            req["attachmentSources"] = [f[3] for f in files]
+        if sage:
+            req["sage"] = True
+        path = f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
+        print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  sage={sage}")
+        r = _post_json(s, path, req, slug=slug, token=tok)
+    except Exception as e:
+        # 載ったか分からない。自動では送り直さない（同じ内容なら同じ requestId で送るので、
+        # 利用者がもう一度押しても二重にならない）
+        print(f"[AIMG] 書き込み 通信エラー: {type(e).__name__}: {e}")
+        return False, ("通信が切れました。書き込めたかは分かりません。\n"
+                       "内容を変えずにもう一度「書き込む」を押せば、二重にはなりません"
+                       "（あいもげが同じ書き込みと見分けます）。\n" f"（{type(e).__name__}）"), 0
+    if r.status_code != 201:
+        if r.status_code in (400, 401, 403, 404, 422):
+            _forget_request(key)      # 受け付けられなかった。直して送る時は新しい書き込み
+        print(f"[AIMG] 書き込み 失敗 {r.status_code}")
+        return False, "書き込めませんでした: " + _post_error_text(r), 0
+    d = r.json() or {}
+    _forget_request(key)
+    tid = d.get("threadId") or tid
+    seq = int(d.get("seq") or 0)
+    no = _find_no(fetcher, slug, tid, seq)
+    if not resto and no:
+        G.remember_ids(slug, [(no, tid)])
+    print(f"[AIMG] 書き込み 成功  seq={seq}  No.{no}  status={d.get('status')}")
+    return True, "", no
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# そうだね・del・削除
+# ══════════════════════════════════════════════════════════════════════════════
+
+_REACT_ERR_TEXT = {
+    "ACCOUNT_REQUIRED": "あいもげのそうだね・del は、この削除キーで一度書き込んだ後に使えます。",
+    "ACCOUNT_TOO_NEW": "あいもげのそうだね・del は、この削除キーで初めて書き込んでから30分たつと使えます。",
+    "ROLE_FORBIDDEN": "あいもげに、そうだね・del を止められています。",
+}
+
+
+def _react_error(r) -> str:
+    code, msg = _err(r)
+    if r.status_code == 409:
+        return msg or "もう押してあるか、自分の書き込みです"
+    if code in ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND"):
+        clear_credential()
+        return _POST_ERR_TEXT[code]
+    return _REACT_ERR_TEXT.get(code) or msg or f"{r.status_code} {code}"
+
+
+def _delete_key_of(fetcher) -> str:
+    return (getattr(getattr(fetcher, "_settings", None), "delete_key", "") or "")[:64]
+
+
+def react(fetcher, board, no: int, kind: str) -> tuple:
+    """そうだね（kind="up"）・del（"del"）。(成功したか, 文, そうだね数 or -1)"""
+    slug = G.slug_of(board.base_url)
+    tok = credential()
+    if not tok:
+        return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）", -1
+    ref = G.post_ref(fetcher, slug, int(no))
+    if not ref:
+        return False, "このレスがあいもげのどの書き込みか分かりません（スレを読み直してください）", -1
+    pid, tid, seq = ref
+    try:
+        r = _post_json(fetcher.session, f"/posts/{pid}/reactions/{kind}", None,
+                       slug=slug, token=tok, delete_key=_delete_key_of(fetcher), method="PUT")
+    except Exception as e:
+        return False, f"送れませんでした: {e}", -1
+    if r.status_code != 200:
+        return False, _react_error(r), -1
+    cnt = -1
+    if kind == "up":
+        try:
+            st, _r, _e = G._get_json(fetcher.session, f"/threads/{tid}/state", slug, 20)
+            for x in (st or {}).get("postStates") or []:
+                if _seq_of(x) == seq:
+                    cnt = int((x.get("reactions") or {}).get("up") or 0)
+        except Exception:
+            pass
+    return True, "登録しました", cnt
+
+
+def delete_post(fetcher, board, no: int, pwd: str, onlyimg: bool = False) -> tuple:
+    """自分の書き込みを消す。(成功したか, 文)"""
+    if onlyimg:
+        return False, "あいもげでは、画像だけを消すことはできません"
+    slug = G.slug_of(board.base_url)
+    tok = credential()
+    if not tok:
+        return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）"
+    ref = G.post_ref(fetcher, slug, int(no))
+    if not ref:
+        return False, "このレスがあいもげのどの書き込みか分かりません（スレを読み直してください）"
+    try:
+        r = _post_json(fetcher.session, f"/posts/{ref[0]}", {"deleteKey": (pwd or "")[:64]},
+                       slug=slug, token=tok, method="DELETE")
+    except Exception as e:
+        return False, f"送れませんでした: {e}"
+    if r.status_code != 200:
+        code, msg = _err(r)
+        if r.status_code == 403:
+            return False, "削除キーが違います"
+        if code in ("TOKEN_EXPIRED", "TOKEN_NOT_FOUND"):
+            clear_credential()
+            return False, _POST_ERR_TEXT[code]
+        return False, msg or f"{r.status_code} {code}"
+    return True, "登録しました"

@@ -765,6 +765,15 @@ class MainWindow(QMainWindow):
             sm.addAction(_a)
         sm.addSeparator()
         sm.addAction(QAction("お気に入りに追加(&A)", self, triggered=self._add_to_favorites))
+        sm.addSeparator()
+        # あいもげ（nijiurachan.net）への書き込みの許可。ブラウザで「許可」を押してもらう
+        self._act_aimg_auth = QAction("あいもげの書き込みを許可する（ブラウザ）…", self,
+                                      triggered=self._aimg_authorize)
+        self._act_aimg_revoke = QAction("あいもげの許可を解除する…", self,
+                                        triggered=self._aimg_revoke)
+        sm.addAction(self._act_aimg_auth)
+        sm.addAction(self._act_aimg_revoke)
+        sm.aboutToShow.connect(self._update_aimg_menu)
 
         hm = mb.addMenu("ヘルプ(&H)")
         hm.addAction(QAction("アップデートを確認(&U)…", self, triggered=self._check_for_update))
@@ -5642,6 +5651,42 @@ class MainWindow(QMainWindow):
         view.loadFinished.connect(lambda _ok: _update_title())
 
     # ── URL バー ──────────────────────────────────────────────────────────────
+
+    # ── あいもげの書き込みの許可 ─────────────────────────────────────────────
+    def _update_aimg_menu(self):
+        """設定メニューを開いた時、許可の状態（期限）を出す"""
+        try:
+            import futaba2b_aimg_post as _ap
+            if _ap.is_authorized():
+                exp = (_ap.credential_info().get("expiresAt") or "")[:10]
+                self._act_aimg_auth.setText(f"あいもげの書き込みを許可し直す（ブラウザ）…　［許可済み・{exp} まで］")
+                self._act_aimg_revoke.setEnabled(True)
+            else:
+                self._act_aimg_auth.setText("あいもげの書き込みを許可する（ブラウザ）…")
+                self._act_aimg_revoke.setEnabled(False)
+        except Exception as e:
+            print(f"[AIMG] メニューを整えられません: {e}")
+
+    def _aimg_authorize(self):
+        from futaba2b_dialogs import run_aimg_authorize
+        run_aimg_authorize(self, self._fetcher)
+
+    def _aimg_revoke(self):
+        r = QMessageBox.question(
+            self, "あいもげの許可を解除",
+            "あいもげへの書き込みの許可を解除しますか？\n"
+            "（もう一度書き込む時は、ブラウザで許可し直します）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if r != QMessageBox.StandardButton.Yes:
+            return
+        import futaba2b_aimg_post as _ap
+
+        def _run():
+            _ok, msg = _ap.revoke(self._fetcher.session)
+            self._main_thread_call.emit(
+                lambda: QMessageBox.information(self, "あいもげの許可を解除", msg))
+        threading.Thread(target=_run, daemon=True).start()
 
     def _on_url_enter(self):
         url = self._url_bar.text().strip()

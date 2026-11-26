@@ -147,7 +147,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.565"
+APP_VER = "0.9.566"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -6638,6 +6638,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
     _read_counts_changed = Signal()     # 既読の数を覚えた → 少し待って保存（BG→UI）
     _subdir_checked   = Signal(str, bool)  # 保存先にサブフォルダがあるかを調べ終えた（BG→UI）
     _sodane_signal    = Signal(int, int) # (no, count) そうだね更新
+    _toast_signal     = Signal(str)      # ページ下部に短い知らせを出す（BG→UI）
     _hz_ready         = Signal(object, int)  # (縮めた QImage, 世代) 画像のオンマウス拡大（BG→UI）
     status_info       = Signal(object)  # ステータスバー更新用
     _del_result       = Signal(bool, str)  # 削除結果
@@ -6697,6 +6698,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._read_counts_changed.connect(self._save_read_counts_soon)
         self._subdir_checked.connect(self._on_subdir_checked)
         self._sodane_signal.connect(self._apply_sodane_js)
+        self._toast_signal.connect(self._show_toast)
         self._del_result.connect(self._on_del_result)
         self._pending_scroll  = 0
         # 再描画をまたいで位置を戻すための目印 (レスNo, そのレス上端からのズレpx)
@@ -7896,6 +7898,30 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._prev_scroll_y  = int(scroll_y)  # 前回位置として記録
         self._pending_scroll = int(scroll_y)
         self.load_thread(self._board, self._thread_no)
+
+    def _show_toast(self, text: str, ms: int = 4000):
+        """ページ下部中央に短い知らせを出す（_show_no_new_toast と同じ見た目・長めに出す）"""
+        import json as _json
+        js = (
+            "(function(){"
+            "var el=document.getElementById('_nonewmsg');"
+            "if(!el){el=document.createElement('div');el.id='_nonewmsg';"
+            "el.style.cssText='position:fixed;bottom:30px;left:50%;"
+            "transform:translateX(-50%);background:rgba(255,192,203,0.7);color:#000;"
+            "border:1px solid rgba(0,0,0,0.6);"
+            "padding:7px 18px;border-radius:5px;z-index:99999;font-size:10pt;"
+            "pointer-events:none;opacity:0;transition:opacity 0.2s;white-space:pre-line;';"
+            "document.body.appendChild(el);}"
+            f"el.textContent={_json.dumps(str(text))};"
+            "if(el._t)clearTimeout(el._t);"
+            "el.style.opacity='1';"
+            f"el._t=setTimeout(function(){{el.style.opacity='0';}},{int(ms)});"
+            "})();"
+        )
+        try:
+            self._view.page().runJavaScript(js)
+        except Exception:
+            pass
 
     def _show_no_new_toast(self):
         """手動更新で新着レスが無かった時、ページ下部中央にトースト通知を出す。
@@ -11489,6 +11515,12 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 self._sodane_signal.emit(no, cnt)
                 # 開き直した時に控えの古い数へ戻らないよう、控えにも残す
                 self._fetcher.save_sodane_to_cache(_url, {no: cnt})
+            elif _aimg.is_aimg_board(self._board):
+                # あいもげは、そうだねに条件がある（許可・削除キーで書き込んでから30分 等）。
+                # 黙っていると押せたか分からないので訳を出す
+                _err = getattr(self._fetcher, "last_sodane_error", "") or ""
+                if _err:
+                    self._toast_signal.emit(_err)
         threading.Thread(target=_do, daemon=True).start()
 
     def _apply_sodane_js(self, no: int, cnt: int):
