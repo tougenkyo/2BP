@@ -760,6 +760,11 @@ def fetch_thread(fetcher, board, no: int):
     fetcher._clear_diff_sidecar(url)
     index_refs(slug, html)
     th = fetcher._parse_thread(html, board, no, url)
+    # 板の注意事項・添付の上限・見ている人数（返信の窓・下の欄で使う。控えがあれば通信しない）
+    try:
+        apply_board_info(fetcher, board)
+    except Exception as e:
+        print(f"[AIMG] 板の情報: {e}")
     th.last_updated = now_str
     th.received_count = len(th.res_list)
     th.is_full = bool(data.get("closedAt"))
@@ -904,6 +909,112 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
     new_posts.sort(key=lambda p: int(p.get("seq") or 0))
     result["new_res"] = _posts_to_res(fetcher, board, new_posts, show_id, uid)
     return result
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 板の情報（見ている人数・書き込みの条件・板の注意事項）
+# ══════════════════════════════════════════════════════════════════════════════
+
+_INFO_TTL = 3600            # 書き込みの条件・注意事項は1時間ごとに引き直す
+_ONLINE_TTL = 60            # 見ている人数は1分ごと
+_info_lock = threading.Lock()
+_info: dict = {}            # slug → {"t", "policy", "terms_text", "terms_html"}
+_online: dict = {}          # slug → (時刻, 人数)
+
+
+def _terms_to_text_html(md: str) -> tuple:
+    """板の注意事項（Markdown。<span class="highlight"> が混じる）→ (素の文字, 簡単な HTML)"""
+    texts, htmls = [], []
+    for raw in (md or "").replace("\r\n", "\n").split("\n"):
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        s = raw.strip()
+        head = s.startswith("#")
+        if head:
+            s = s.lstrip("#").strip()
+        item = s.startswith(("- ", "* "))
+        if item:
+            s = s[2:].strip()
+        plain = re.sub(r"<[^>]+>", "", s)
+        e = _html.escape(s, quote=False)
+        # 目立たせる所（highlight）だけは色を付けて残す
+        e = re.sub(r'&lt;span class="highlight"&gt;(.*?)&lt;/span&gt;',
+                   r'<span style="color:#ff8080">\1</span>', e)
+        e = re.sub(r"&lt;/?[a-zA-Z][^&]*?&gt;", "", e)
+        pad = "　" * (indent // 4 + (1 if item else 0))
+        mark = "・" if item else ""
+        texts.append(("【" + plain + "】") if head else (pad + mark + plain))
+        htmls.append(f"<b>{e}</b>" if head else f"{pad}{mark}{e}")
+    return "\n".join(texts), "<div>" + "<br>".join(htmls) + "</div>" if htmls else ""
+
+
+def _info_for(fetcher, slug: str) -> dict:
+    """書き込みの条件（GET /client-policy）と注意事項（GET /boards/{slug}/terms）。
+    取れなかった物は前の控えのまま。"""
+    now = time.time()
+    with _info_lock:
+        rec = dict(_info.get(slug) or {})
+    if rec and now - rec.get("t", 0) < _INFO_TTL:
+        return rec
+    rec["t"] = now
+    try:
+        pol, _r, _e = _get_json(fetcher.session, "/client-policy", slug, 15)
+        if isinstance(pol, dict):
+            rec["policy"] = pol
+    except Exception as e:
+        print(f"[AIMG] 書き込みの条件を取れません [{slug}]: {e}")
+    try:
+        tm, _r, _e = _get_json(fetcher.session, f"/boards/{slug}/terms", slug, 15)
+        if isinstance(tm, dict) and tm.get("termsMarkdown"):
+            rec["terms_text"], rec["terms_html"] = _terms_to_text_html(tm["termsMarkdown"])
+    except Exception as e:
+        print(f"[AIMG] 板の注意事項を取れません [{slug}]: {e}")
+    with _info_lock:
+        _info[slug] = rec
+    return rec
+
+
+def policy_for(fetcher, slug: str) -> dict:
+    """書き込みの条件（maxBodyLength・maxFileSizeBytes・allowedMimeTypes など）。無ければ {}"""
+    try:
+        return dict(_info_for(fetcher, slug).get("policy") or {})
+    except Exception:
+        return {}
+
+
+def apply_board_info(fetcher, board, online: bool = True) -> None:
+    """板の情報を board に入れる（ふたばの futaba.htm から読む物の代わり）。
+    見ている人数（直近30分）・添付の上限・板の注意事項。"""
+    slug = slug_of(getattr(board, "base_url", "") or "")
+    if not slug:
+        return
+    rec = _info_for(fetcher, slug)
+    pol = rec.get("policy") or {}
+    try:
+        if int(pol.get("maxFileSizeBytes") or 0) > 0:
+            board.max_file_bytes = int(pol["maxFileSizeBytes"])
+    except (TypeError, ValueError):
+        pass
+    if rec.get("terms_text"):
+        board.board_rules_text = rec["terms_text"]
+        board.board_rules_html = rec.get("terms_html") or ""
+    if not online:
+        return
+    now = time.time()
+    with _info_lock:
+        t, cnt = _online.get(slug, (0.0, -1))
+    if now - t >= _ONLINE_TTL:
+        try:
+            d, _r, _e = _get_json(fetcher.session, "/online-users", slug, 10)
+            if isinstance(d, dict) and d.get("count") is not None:
+                cnt = int(d["count"])
+        except Exception as e:
+            print(f"[AIMG] 見ている人数を取れません [{slug}]: {e}")
+        with _info_lock:
+            _online[slug] = (now, cnt)
+    if cnt >= 0:
+        board.viewers = cnt
 
 
 # ══════════════════════════════════════════════════════════════════════════════

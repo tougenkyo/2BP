@@ -523,8 +523,16 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
             info["need_auth"] = True
         return False, NEED_AUTH + "\nもう一度「書き込む」を押すと、許可の画面を開きます。", 0
     body = (comment or "").replace("\r\n", "\n")
-    if len(body) > 4000:
-        return False, f"本文が長すぎます（{len(body)}字。あいもげは4000字まで）", 0
+    # 板ごとの書き込みの条件（GET /client-policy）。取れなければ今までの値
+    pol = G.policy_for(fetcher, slug)
+    try:
+        max_body = int(pol.get("maxBodyLength") or 4000)
+        max_file = int(pol.get("maxFileSizeBytes") or 20 * 1024 * 1024)
+    except (TypeError, ValueError):
+        max_body, max_file = 4000, 20 * 1024 * 1024
+    mimes = [m for m in (pol.get("allowedMimeTypes") or []) if isinstance(m, str)]
+    if len(body) > max_body:
+        return False, f"本文が長すぎます（{len(body)}字。この板は{max_body}字まで）", 0
     dkey = (delete_key or getattr(getattr(fetcher, "_settings", None), "delete_key", "") or "")[:64]
     if not dkey:
         return False, "削除キーが空です（あいもげは削除キーが要ります）", 0
@@ -537,10 +545,16 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
     if oekaki_b64:
         files.append((base64.b64decode(oekaki_b64), "oekaki.png", "image/png", "oekaki"))
     for data, name, _m, _s in files:
-        if len(data) > 20 * 1024 * 1024:
-            return False, f"添付が大きすぎます（{len(data) // 1024:,}KB。あいもげは20MBまで）", 0
+        if len(data) > max_file:
+            return False, (f"添付が大きすぎます（{len(data) // 1024:,}KB。"
+                           "この板は" + (f"{max_file // 1024 // 1024}MB" if max_file >= 1024 * 1024
+                                        else f"{max_file // 1024:,}KB") + "まで）"), 0
+        if mimes and _s == "file" and _m not in mimes:
+            return False, (f"この形式（{_m}）は、この板に添付できません。\n"
+                           f"添付できる形式: {', '.join(x.split('/')[-1] for x in mimes)}"), 0
     sage = "sage" in (email or "").lower()
     key = json.dumps([slug, int(resto or 0), body, sage, dkey,
+                      bool(not resto and "id表示" in (email or "")),
                       [hashlib.sha256(f[0]).hexdigest() for f in files]], ensure_ascii=False)
     rid = _request_id_for(key)
     tid = ""
@@ -569,6 +583,9 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
             req["attachmentSources"] = [f[3] for f in files]
         if sage:
             req["sage"] = True
+        if not resto and "id表示" in (email or ""):
+            # あいもげも、スレ立ての時にメール欄（ACT欄）へ「id表示」でID表示のスレになる
+            req["showId"] = True
         path = f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
         print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  sage={sage}")
         r = _post_json(s, path, req, slug=slug, token=tok)

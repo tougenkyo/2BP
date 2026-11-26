@@ -1415,6 +1415,29 @@ class PostDialog(QDialog):
     scroll_after_post = Signal()        # 投稿成功後に最下部スクロール要求
     activate_tab      = Signal(int)     # タイトルバークリック → 対応タブをアクティブ化
 
+    def _is_aimg_board(self) -> bool:
+        try:
+            import futaba2b_aimg as _ag
+            return _ag.is_aimg_board(getattr(self, "_board", None))
+        except Exception:
+            return False
+
+    def _aimg_adjust_fields(self, is_new_thread: bool) -> None:
+        """あいもげの板では、使えない欄を押せなくする。
+        名前・題名はあいもげに無く、入れても送られない（以前は黙って捨てていた）。
+        スレ立てのメール欄は「id表示」だけ効く（ip表示・・3・ は無い）。"""
+        if not self._is_aimg_board():
+            return
+        for w, ph in ((self._name, "あいもげには名前欄がありません"),
+                      (self._sub, "あいもげには題名がありません")):
+            w.setEnabled(False)
+            w.setPlaceholderText(ph)
+            w.setToolTip(ph)
+        if is_new_thread:
+            for b in list(self._mail_btns):
+                if b.text() != "id表示":
+                    b.setVisible(False)
+
     def __init__(self, board: BoardInfo, fetcher: FutabaFetcher,
                  settings: AppSettings, resto: int = 0,
                  quote_text: str = "", on_success=None, parent=None):
@@ -1555,6 +1578,7 @@ class PostDialog(QDialog):
         sub_lay.addStretch()
         form.addRow("題名", sub_lay)
         lay.addLayout(form)
+        self._aimg_adjust_fields(is_new_thread)
 
         # ── コメント / 手書き エリア（左サイドバー + QStackedWidget）──────
         from PySide6.QtWidgets import QStackedWidget
@@ -1865,7 +1889,8 @@ class PostDialog(QDialog):
         self._key.setEchoMode(QLineEdit.EchoMode.Password)
         self._key.setFixedWidth(120)
         btn_row.addWidget(self._key)
-        btn_row.addWidget(QLabel("（削除用 英数字で8字以内）"))
+        btn_row.addWidget(QLabel("（削除用 64字まで）" if self._is_aimg_board()
+                                 else "（削除用 英数字で8字以内）"))
         btn_row.addStretch()
         if not is_new_thread:
             self._chk_scroll_bottom = QCheckBox("投稿後に最下部へ")

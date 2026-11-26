@@ -2265,7 +2265,13 @@ class FutabaFetcher:
 
     def fetch_board_top(self, board: BoardInfo) -> list[CatalogEntry]:
         if _aimg.is_aimg_board(board):
-            return []       # あいもげはカタログに全部入っている
+            # あいもげはカタログに全部入っている。板の情報（見ている人数・注意事項・
+            # 添付の上限）だけ、ふたばの futaba.htm の代わりに API から入れる
+            try:
+                _aimg.apply_board_info(self, board)
+            except Exception as e:
+                print(f"[AIMG] 板の情報: {e}")
+            return []
         html = self._get_html(board.url)
         return self._parse_board_top(html, board) if html else []
 
