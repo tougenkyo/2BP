@@ -660,15 +660,34 @@ def delete_post(fetcher, board, no: int, pwd: str, onlyimg: bool = False) -> tup
     ref = G.post_ref(fetcher, slug, int(no))
     if not ref:
         return False, "このレスがあいもげのどの書き込みか分かりません（スレを読み直してください）"
-    try:
-        r = _post_json(fetcher.session, f"/posts/{ref[0]}", {"deleteKey": (pwd or "")[:64]},
-                       slug=slug, token=tok, method="DELETE")
-    except Exception as e:
-        return False, f"送れませんでした: {e}"
+    # 削除の窓の削除キー欄は、空なら JS がでたらめな8文字を入れる（ふたばは Cookie で
+    # 見分けるので通る）。あいもげは書き込んだ時のキーでしか消せないので、欄のキーで
+    # 断られたら、書き込みに使った設定の削除キーでもう一度だけ試す
+    keys = [(pwd or "")[:64]]
+    _sk = _delete_key_of(fetcher)
+    if _sk and _sk not in keys:
+        keys.append(_sk)
+    r = None
+    tried = 0
+    for k in keys:
+        tried += 1
+        try:
+            r = _post_json(fetcher.session, f"/posts/{ref[0]}", {"deleteKey": k},
+                           slug=slug, token=tok, method="DELETE")
+        except Exception as e:
+            return False, f"送れませんでした: {e}"
+        if r.status_code != 403:
+            break
     if r.status_code != 200:
         code, msg = _err(r)
+        print(f"[AIMG] 削除 失敗 {r.status_code} {code} {msg[:80]}  試したキー{tried}個")
         if r.status_code == 403:
-            return False, "削除キーが違います"
+            # 403 は削除キー違いのほかに BAN でも返る。あいもげの説明があればそれを出す
+            return False, ((msg or "削除キーが違います")
+                           + "\n（あいもげは、書き込んだ時の削除キーでしか消せません。"
+                             "2BP からの書き込みは設定の削除キーを使っています）")
+        if r.status_code == 404:
+            return False, msg or "このレスは、もう消されているか見つかりません"
         t = _token_rejected(r, code, slug, cred_slug)
         if t:
             return False, t
