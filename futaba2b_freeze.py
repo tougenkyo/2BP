@@ -115,6 +115,28 @@ def stack_lines(skip_ident=None, main_depth: int = 30, other_depth: int = 12) ->
     return out
 
 
+NATIVE_MAX_LINES = 40
+
+
+def native_main_lines() -> list:
+    """画面のスレッドの Qt・Chromium の中の場所（futaba2b_nativestack）。
+    Python の処理場所が app.exec() で止まっている時、どの部品の中で止まっているかが分かる。
+    Windows（64 ビット）だけ。調べられなければその旨を 1 行"""
+    try:
+        import futaba2b_nativestack as _ns
+        if not _ns.available():
+            return []
+        rows = _ns.main_thread_lines()
+    except Exception as e:
+        return [f"{TAG} （画面のスレッドの Qt の中の場所を調べられませんでした: {e}）"]
+    rows.reverse()                  # Python の処理場所と同じく、新しい呼び出しを下に
+    out = [f"{TAG} ── 画面のスレッドの Qt の中（部品+位置・近い公開名。新しい呼び出しが下）"]
+    if len(rows) > NATIVE_MAX_LINES:
+        out.append(f"    …（上に {len(rows) - NATIVE_MAX_LINES} 段）")
+        rows = rows[-NATIVE_MAX_LINES:]
+    return out + rows
+
+
 def _describe(w) -> str:
     """窓・部品を人が見て分かる形に"""
     try:
@@ -283,6 +305,7 @@ class FreezeWatch(QObject):
                 lines = [head] + stack_lines(skip_ident=me)
             except Exception as e:
                 lines = [head, f"{TAG} （処理場所を調べられませんでした: {e}）"]
+            lines += native_main_lines()
             self._say(lines)
             if first:
                 # 書けたので保険は要らない（二重に書かない）。戻れば掛け直す
