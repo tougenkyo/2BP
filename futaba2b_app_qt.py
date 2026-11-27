@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.578"
+APP_VER = "0.9.579"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -10098,6 +10098,14 @@ class ThreadView(_MouseGestureMixin, QWidget):
         NG を渡さず全レスを中身ありで描いていたため、隠したレスの本文まで
         ▼の集計に加わり、返信モードと▼の数・付く先が食い違っていた
         （隠した削除レスの引用行が、元のレスへの引用を横取りする等）。"""
+        # 少しずつ作っている途中の分があれば、それは捨てる（こちらで作り終える）
+        self._respool_gen = getattr(self, '_respool_gen', 0) + 1
+        frag = self._respool_prepare(id_counts, id_warn)
+        return ''.join(frag(r) for r in res_list)
+
+    def _respool_prepare(self, id_counts=None, id_warn: int = 0):
+        """_build_respool_html の下ごしらえ（キャッシュの確かめ）をして、
+        レス1件の HTML を返す関数を返す（キャッシュがあればそれを使う）"""
         # スレッド同一性ガード: ビューが別スレに切り替わった場合は res_no が衝突
         # しうるためキャッシュを破棄する（通常タブは1スレ固定なので発生しない保険）。
         _tno = self._thread.no if self._thread else None
@@ -10131,21 +10139,61 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 return (_c, _ng.get_ng_image_hide_mode(r) if _c == "ng" else "")
             except Exception:
                 return None
-        parts = []
-        for r in res_list:
+
+        def _frag(r):
             idc = id_counts.get(r.id_str, 0) if (id_counts and r.id_str) else 0
             sig = (idc, id_warn, r.sodane, r.is_new, r.is_deleted, r.expiry_str,
                    r.no in _hidden, r.no in _del, _ng_reveal, _img_ng(r))
             ent = cache.get(r.no)
             if ent is not None and ent[0] == sig:
-                parts.append(ent[1])
+                return ent[1]
+            frag = render_res(r, r.is_op, [], id_counts=id_counts, id_warn_count=id_warn,
+                              ng_filter=_ng, ng_settings=self._settings,
+                              hidden_nos=_hidden, del_nos=_del, ng_reveal=_ng_reveal)
+            cache[r.no] = (sig, frag)
+            return frag
+        return _frag
+
+    _RESPOOL_SLICE_SEC = 0.03     # 少しずつ作る時、1回に使う長さ
+
+    def _build_respool_html_soon(self, res_list, id_counts, id_warn, mode: str, done) -> None:
+        """_build_respool_html と同じ物を、画面の処理の合間に少しずつ作って done(html) を呼ぶ。
+
+        画像/引用モードへの切替の初回は全レスを描く（1000レスで 0.2 秒ほど。サブ機の
+        起動直後で混んでいる時は 3 秒を超えた）。以前は作り終えるまで画面の処理が
+        止まり、切替の表示もその後だった。今は先に切り替えて見せてから、0.03 秒ずつ
+        作る（作った分はキャッシュに入るので、2回目からはすぐ終わる）。
+        裏のスレッドでは作らない（レスや NG の表を画面の側と同時に触ることになる）。
+        途中で別の描き直し・別のモードになったら捨てる（done は呼ばない）"""
+        self._respool_gen = getattr(self, '_respool_gen', 0) + 1
+        gen = self._respool_gen
+        frag = self._respool_prepare(id_counts, id_warn)
+        items = list(res_list)        # 途中で一覧が差し替わっても、頼まれた時の分で作る
+        parts = []
+        pos = [0]
+
+        def _step():
+            try:
+                if (getattr(self, '_respool_gen', 0) != gen
+                        or getattr(self, '_loaded_page_mode', None) != mode):
+                    return
+            except RuntimeError:
+                return                    # タブが閉じられた
+            t_end = time.perf_counter() + self._RESPOOL_SLICE_SEC
+            i, n = pos[0], len(items)
+            while i < n:
+                parts.append(frag(items[i]))
+                i += 1
+                if time.perf_counter() >= t_end:
+                    break
+            pos[0] = i
+            if i < n:
+                QTimer.singleShot(0, self, _step)
             else:
-                frag = render_res(r, r.is_op, [], id_counts=id_counts, id_warn_count=id_warn,
-                                  ng_filter=_ng, ng_settings=self._settings,
-                                  hidden_nos=_hidden, del_nos=_del, ng_reveal=_ng_reveal)
-                cache[r.no] = (sig, frag)
-                parts.append(frag)
-        return ''.join(parts)
+                self._respool_step = None
+                done(''.join(parts))
+        self._respool_step = _step        # 続きの呼び出しが消えないよう持っておく
+        _step()
 
     def _respool_inject_js(self, pool_inner_html: str) -> str:
         """隠しプール(_respool)の中身を後注入するJSを返す。
@@ -10616,11 +10664,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
             render_node(r.no, "", True, 0)
         rows.append('<div class="qt-sep"></div>')
 
-        # ポップアップ用：各レスのHTMLを _respool に格納
-        res_pool_html = self._build_respool_html(res_list)
+        # ポップアップ用：各レスのHTMLを _respool に格納。中身はページを読み込ませて
+        # いる間に少しずつ作って後から流し込む（_start_pool_soon）
         res_pool = ('<div id="_respool" style="position:absolute;left:-9999px;width:520px;'
-                    'visibility:hidden;pointer-events:none;">'
-                    + res_pool_html + '</div>')
+                    'visibility:hidden;pointer-events:none;"></div>')
 
         _qt_add = _QT_MODE_CSS
         _sbc = getattr(self._settings, 'scroll_bottom_count', 5)
@@ -10641,6 +10688,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         url = (self._thread.url if self._thread else None) or "https://www.2chan.net/"
         self._load_html_via_tempfile(html, QUrl(url))
         self._loaded_page_mode = 'quote'
+        self._start_pool_soon(res_list, None, 0, 'quote')
         self._sync_del_btn_after_full_render()
 
     def _render_quote_mode_with_scroll(self, scroll_y: int = 0):
@@ -10743,7 +10791,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # プレースホルダのみ入れ、重い全レスプールHTMLのDOMパースは初回ペイント後に
         # 後注入する（_respool_inject_js）。画像/引用切替が「固まる」主因は
         # このプール(1000レス規模)を innerHTML で同時パースしていたことによる。
-        res_pool_html = self._build_respool_html(res_list)
+        # プールの HTML も入替の後に少しずつ作る（_build_respool_html_soon）
         res_pool = ('<div id="_respool" style="position:absolute;left:-9999px;width:520px;'
                     'visibility:hidden;pointer-events:none;"></div>')
 
@@ -10771,16 +10819,9 @@ class ThreadView(_MouseGestureMixin, QWidget):
             "window.restoreShownImgs&&restoreShownImgs();\n"
             f"window.scrollTo(0, {int(scroll_y)});\n"
         )
-        _pool_js = self._respool_inject_js(res_pool_html)
         self._loaded_page_mode = 'quote'
-        # swap（即ペイント）→ プール後注入＋▼構築 → ポップアップJS注入 の直列実行
-        def _after_pool(_r2):
-            QTimer.singleShot(50, self._inject_popup_js)
-        def _after_swap(_r):
-            # 非同期コールバックのため、この時点でタブが閉じられていることがある
-            _safe_run_js(self._view, _pool_js, _after_pool)
-            self._reapply_extract()   # 入替で消えた抽出を出し直す
-        _safe_run_js(self._view, js, _after_swap)
+        # swap（即ペイント）→ プールを作る → プール後注入＋▼構築 → ポップアップJS注入 の直列実行
+        self._start_pool_after_swap(js, res_list, None, 0, 'quote')
 
     def _image_mode_entries(self) -> list:
         """画像モードに並べる項目を作る（返信モードと同じ順＝投稿順）。
@@ -10908,15 +10949,16 @@ class ThreadView(_MouseGestureMixin, QWidget):
             if _r.id_str:
                 _id_counts[_r.id_str] = _id_counts.get(_r.id_str, 0) + 1
         _id_warn = getattr(self._settings, 'id_warn_count', 5)
-        _respool_inner=self._build_respool_html(self._thread.res_list, _id_counts, _id_warn)
+        # プールの中身は、ページを読み込ませている間に少しずつ作って後から流し込む
+        # （_start_pool_soon。以前はここで全部作ってからページに入れていた）
+        _pool_res = self._thread.res_list
         _cols = max(1, int(getattr(self._settings, "image_mode_cols", 6)))
         _img_add = _img_mode_css(_cols)
         # 画像モード固有関数のみ追加定義（_b/openImgBg/sodane/openUrl等はWEBCHANNEL_JSで共通定義）
         _img_js = "function openGalleryImg(i){_b('openGalleryImg',[i]);}" + _GAL_SEL_JS
         # 隠しレスプール（popup_js が getElementById('rNNNN') で参照する）
         res_pool = ('<div id="_respool" style="position:absolute;left:-9999px;width:520px;'
-                    'visibility:hidden;pointer-events:none;">'
-                    + _respool_inner + '</div>')
+                    'visibility:hidden;pointer-events:none;"></div>')
         _sbc_img = getattr(self._settings, 'scroll_bottom_count', 5)
         _scroll_js_img = _make_scroll_bottom_js(_sbc_img, getattr(self._settings,'scroll_top_count',0))
         _ucss_i = self._user_css()
@@ -10936,6 +10978,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         url=(self._thread.url if self._thread else None) or 'https://www.2chan.net/'
         self._load_html_via_tempfile(html, QUrl(url))
         self._loaded_page_mode = 'image'
+        self._start_pool_soon(_pool_res, _id_counts, _id_warn, 'image')
         self._sync_del_btn_after_full_render()
 
     def _render_image_mode_with_scroll(self, scroll_y: int = 0):
@@ -10959,9 +11002,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
             if _r.id_str:
                 _id_counts[_r.id_str] = _id_counts.get(_r.id_str, 0) + 1
         _id_warn = getattr(self._settings, 'id_warn_count', 5)
-        _respool_inner=self._build_respool_html(self._thread.res_list, _id_counts, _id_warn)
+        _pool_res = self._thread.res_list
         # 切替を速くするため、body入替には空のプレースホルダのみ入れ、重い全レス
         # プールHTMLのDOMパースは初回ペイント後に後注入する（_respool_inject_js）。
+        # プールの HTML も入替の後に少しずつ作る（_build_respool_html_soon）。
         res_pool = ('<div id="_respool" style="position:absolute;left:-9999px;width:520px;'
                     'visibility:hidden;pointer-events:none;"></div>')
         grid_html = (getattr(self, "_error_banner_html", "")
@@ -11002,16 +11046,49 @@ class ThreadView(_MouseGestureMixin, QWidget):
             "window.restoreShownImgs&&restoreShownImgs();\n"
             "window.scrollTo(0, " + str(int(scroll_y)) + ");\n"
         )
-        _pool_js = self._respool_inject_js(_respool_inner)
         self._loaded_page_mode = 'image'
-        # swap（即ペイント）→ プール後注入＋▼構築 → ポップアップJS注入 の直列実行
-        def _after_pool(_r2):
-            QTimer.singleShot(50, self._inject_popup_js)
+        # swap（即ペイント）→ プールを作る → プール後注入＋▼構築 → ポップアップJS注入 の直列実行
+        self._start_pool_after_swap(js, _pool_res, _id_counts, _id_warn, 'image')
+
+    def _start_pool_after_swap(self, swap_js, res_list, id_counts, id_warn, mode: str):
+        """画像/引用モードの body 入替（swap_js）の後に、隠しプールを少しずつ作って
+        流し込み、▼とポップアップを付け直す。抽出の出し直しはプールの後
+        （以前と同じ順。抽出のパネルはプールのレスも見る）"""
         def _after_swap(_r):
             # 非同期コールバックのため、この時点でタブが閉じられていることがある
-            _safe_run_js(self._view, _pool_js, _after_pool)
-            self._reapply_extract()   # 入替で消えた抽出を出し直す
-        _safe_run_js(self._view, js, _after_swap)
+            try:
+                self._start_pool_soon(res_list, id_counts, id_warn, mode)
+            except RuntimeError:
+                pass
+        _safe_run_js(self._view, swap_js, _after_swap)
+
+    def _start_pool_soon(self, res_list, id_counts, id_warn, mode: str):
+        """隠しプールを少しずつ作り、できたらページへ流し込む（_inject_pool_when_ready）"""
+        gen = getattr(self, '_respool_gen', 0) + 1     # _build_respool_html_soon が振る番号
+        self._build_respool_html_soon(
+            res_list, id_counts, id_warn, mode,
+            lambda inner: self._inject_pool_when_ready(inner, mode, gen))
+
+    def _inject_pool_when_ready(self, inner: str, mode: str, gen, tries: int = 0):
+        """作り終えた隠しプールを流し込み、▼とポップアップを付け直す。抽出の出し直しは
+        プールの後（以前と同じ順。抽出のパネルはプールのレスも見る）。
+        ページを丸ごと読み込んでいる途中なら、読み終わるまで待つ。
+        その間に別の描き直し・別のモードになったら捨てる"""
+        try:
+            if (gen is not None and getattr(self, '_respool_gen', 0) != gen) \
+                    or getattr(self, '_loaded_page_mode', None) != mode:
+                return
+            if not getattr(self, '_thread_page_live', False):
+                if tries < 600:            # 30 秒まで待つ
+                    QTimer.singleShot(50, self, lambda: self._inject_pool_when_ready(
+                        inner, mode, gen, tries + 1))
+                return
+        except RuntimeError:
+            return                        # タブが閉じられた
+        def _after_pool(_r2):
+            QTimer.singleShot(50, self._inject_popup_js)
+        _safe_run_js(self._view, self._respool_inject_js(inner), _after_pool)
+        self._reapply_extract()   # 入替で消えた抽出を出し直す
 
     def _on_gallery_img(self, idx: int):
         lst = getattr(self, '_gallery_list', [])
