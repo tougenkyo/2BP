@@ -160,7 +160,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.586"
+APP_VER = "0.9.587"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7591,12 +7591,21 @@ class ThreadView(_MouseGestureMixin, QWidget):
             return ""
         return f'<div id="__aimgban">{h}</div>'
 
+    def _aimg_banner_bottom(self) -> bool:
+        """設定「あいもげの支援バナーを下に出す」（カタログと同じ設定。スレではページの一番下）"""
+        return bool(getattr(self._settings, "aimg_banner_bottom", False))
+
+    def _aimg_banner_where(self) -> str:
+        # 返信モードの新着は .thread-end の前に足されるので、一番下に置いても新着の後ろに残る
+        return "beforeend" if self._aimg_banner_bottom() else "afterbegin"
+
     def _aimg_banner_js(self) -> str:
-        """ページの支援バナーを今の状態に合わせる JS（入れる・出さないなら外す）"""
+        """ページの支援バナーを今の状態に合わせる JS（入れる・置き場所を変える・出さないなら外す）"""
         import json as _json
-        return ("(function(h){var o=document.getElementById('__aimgban');if(o)o.remove();"
-                "if(h&&document.body)document.body.insertAdjacentHTML('afterbegin',h);})("
-                + _json.dumps(self._aimg_banner_block(), ensure_ascii=False) + ");\n")
+        return ("(function(h,w){var o=document.getElementById('__aimgban');if(o)o.remove();"
+                "if(h&&document.body)document.body.insertAdjacentHTML(w,h);})("
+                + _json.dumps(self._aimg_banner_block(), ensure_ascii=False) + ","
+                + _json.dumps(self._aimg_banner_where()) + ");\n")
 
     def _aimg_banner_ensure_js(self) -> str:
         """支援バナーがページに無ければ入れる JS（入れ替え・読み終わりで使う。あれば触らない）"""
@@ -7604,9 +7613,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
         b = self._aimg_banner_block()
         if not b:
             return ""
-        return ("(function(h){if(!document.getElementById('__aimgban')&&document.body)"
-                "document.body.insertAdjacentHTML('afterbegin',h);})("
-                + _json.dumps(b, ensure_ascii=False) + ");\n")
+        return ("(function(h,w){if(!document.getElementById('__aimgban')&&document.body)"
+                "document.body.insertAdjacentHTML(w,h);})("
+                + _json.dumps(b, ensure_ascii=False) + ","
+                + _json.dumps(self._aimg_banner_where()) + ");\n")
 
     def apply_aimg_banner(self) -> None:
         """設定を変えた・バナーが届いた → 今のページに反映する（読み込み中なら読み終わりで入る）"""
@@ -8895,9 +8905,14 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # あいもげのスレの支援バナーを一番上に（どのモードの読み込みでも。指紋には入れない）
         _ban = self._aimg_banner_block()
         if _ban:
-            _bm = re.search(r"<body[^>]*>", html)
-            if _bm:
-                html = html[:_bm.end()] + _ban + html[_bm.end():]
+            if self._aimg_banner_bottom():
+                _bi = html.rfind("</body>")      # 「下に出す」: ページの一番下
+                if _bi >= 0:
+                    html = html[:_bi] + _ban + html[_bi:]
+            else:
+                _bm = re.search(r"<body[^>]*>", html)
+                if _bm:
+                    html = html[:_bm.end()] + _ban + html[_bm.end():]
 
         # 戻り先が決まっている場合は、HTMLの中で先に位置を合わせる。
         # loadFinished 後に scrollTo すると、その前に先頭が1フレーム描かれて

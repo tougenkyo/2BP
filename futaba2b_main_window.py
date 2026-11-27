@@ -802,7 +802,7 @@ class MainWindow(QMainWindow):
         sm.addAction(self._act_aimg_thread_banner)
         self._act_aimg_banner_bottom = QAction("あいもげの支援バナーを下に出す", self, checkable=True)
         self._act_aimg_banner_bottom.setChecked(bool(getattr(self._settings, "aimg_banner_bottom", False)))
-        self._act_aimg_banner_bottom.setToolTip("チェックするとカタログの一番下に、外すと一番上に出します")
+        self._act_aimg_banner_bottom.setToolTip("チェックするとカタログとスレの一番下に、外すと一番上に出します")
         self._act_aimg_banner_bottom.toggled.connect(self._toggle_aimg_banner_bottom)
         sm.addAction(self._act_aimg_banner_bottom)
         sm.aboutToShow.connect(self._update_aimg_menu)
@@ -1297,11 +1297,17 @@ class MainWindow(QMainWindow):
         dlg.show()
 
     def _toggle_aimg_banner_bottom(self, bottom: bool):
-        """あいもげの支援バナーを、カタログの下に出すか上に出すか。開いているカタログを描き直す
-        （取り直さない＝表示の数を増やさない）"""
+        """あいもげの支援バナーを、カタログ・スレの下に出すか上に出すか。開いているカタログを
+        描き直し、スレのバナーは置き場所を移す（どちらも取り直さない＝表示の数を増やさない）"""
         import futaba2b_aimg as _aimg
         self._settings.aimg_banner_bottom = bool(bottom)
         self._settings.save()
+        for v in self._all_thread_views():
+            try:
+                if getattr(v, "_aimg_banner_html", ""):
+                    v.apply_aimg_banner()
+            except RuntimeError:
+                pass
         for i in range(self._outer_tabs.count()):
             w = self._outer_tabs.widget(i)
             if not isinstance(w, BoardPane) or not _aimg.is_aimg_board(w._board):
