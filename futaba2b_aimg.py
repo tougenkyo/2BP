@@ -1805,10 +1805,17 @@ def search_archive(fetcher, board, keyword: str = "", page: int = 1):
             _server_now(r), _JST).strftime("%H:%M:%S")
     except Exception:
         pass
+    pg = data.get("pagination") or {}
     try:
-        res.scanned = int((data.get("pagination") or {}).get("total") or 0)   # 全部で何スレか
+        res.scanned = int(pg.get("total") or 0)   # 全部で何スレか
     except (TypeError, ValueError):
         res.scanned = 0
+    # 何ページ目か（板内検索の「前の30件・次の30件」で使う）
+    try:
+        res.page = max(1, int(pg.get("page") or params["page"]))
+        res.total_pages = max(res.page, int(pg.get("totalPages") or 0))
+    except (TypeError, ValueError):
+        res.page, res.total_pages = params["page"], params["page"]
     threads = [t for t in (data.get("threads") or []) if isinstance(t, dict) and t.get("threadId")]
     if mix:
         threads = [t for t in threads if t.get("b") and t.get("b") != MIX_SLUG]

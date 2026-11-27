@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.576"
+APP_VER = "0.9.577"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -14713,10 +14713,21 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         self._chk_ng.setChecked(bool(getattr(settings, "search_show_ng", False)))
         self._chk_ng.toggled.connect(self._on_show_toggled)
         tb.addWidget(self._chk_ng)
+        # あいもげの過去ログは30スレずつ。前後のページへ動くボタン（過去ログの時だけ出す）
+        self._arch_page = 1
+        self._btn_prev = QPushButton("◀前の30件"); self._btn_prev.setFixedHeight(22)
+        self._btn_prev.setToolTip("過去ログの、ひとつ新しい側の30スレ")
+        self._btn_prev.clicked.connect(lambda: self.run_search(page=self._arch_page - 1))
+        self._btn_next = QPushButton("次の30件▶"); self._btn_next.setFixedHeight(22)
+        self._btn_next.setToolTip("過去ログの、ひとつ古い側の30スレ")
+        self._btn_next.clicked.connect(lambda: self.run_search(page=self._arch_page + 1))
+        self._act_prev = tb.addWidget(self._btn_prev)
+        self._act_next = tb.addWidget(self._btn_next)
         self._lbl = QLabel("")
         self._apply_lbl_style()
         tb.addWidget(self._lbl)
         lay.addWidget(tb)
+        self._update_page_buttons()
 
         # off-the-record: ディスクキャッシュなし。file:// のページから
         # ふたばのサムネ(https)を読むため LocalContentCanAccessRemoteUrls を許可。
@@ -14813,6 +14824,24 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
                 if self._is_archive() else "板全体の本文を検索（3文字以上が確実）")
         except Exception:
             pass
+        self._update_page_buttons()
+
+    def _update_page_buttons(self):
+        """過去ログの「前の30件・次の30件」。過去ログの結果を出している時だけ出す"""
+        try:
+            r = getattr(self, "_result", None)
+            show = self._is_archive() and r is not None and getattr(r, "source", "") == "aimg_archive" \
+                and not getattr(r, "error", "")
+            self._act_prev.setVisible(bool(show))
+            self._act_next.setVisible(bool(show))
+            if show:
+                pg = int(getattr(r, "page", 1) or 1)
+                tp = int(getattr(r, "total_pages", 1) or 1)
+                busy = bool(getattr(self, "_inflight", False))
+                self._btn_prev.setEnabled(pg > 1 and not busy)
+                self._btn_next.setEnabled(pg < tp and not busy)
+        except (RuntimeError, AttributeError):
+            pass
 
     def _is_archive(self) -> bool:
         """検索先が「過去ログ」（あいもげの板だけにある）か"""
@@ -14858,21 +14887,28 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
 
     # ── 実行 ─────────────────────────────────────────────────────────────
 
-    def run_search(self):
+    def run_search(self, *_args, page: int = 1):
+        """検索する。page は過去ログの何ページ目か（ほかの検索先では使わない）。
+        ボタンの clicked は真偽値を渡してくるので *_args で受けて捨てる"""
         kw = self._edit.text().strip()
         _archive = self._is_archive()       # 過去ログは語が空でも出せる（新しい順の一覧）
         if not self._board or (not kw and not _archive) or self._inflight:
             return
+        try:
+            _page = max(1, int(page or 1))
+        except (TypeError, ValueError):
+            _page = 1
         self._inflight = True
         self._keyword  = kw
         self._btn.setEnabled(False)
+        self._update_page_buttons()
         self._lbl.setText("検索中…")
         _board, _fetcher = self._board, self._fetcher
         _use_cache = (self._src.currentIndex() == 1)
 
         def _work():
             try:
-                r = (_aimg.search_archive(_fetcher, _board, kw) if _archive
+                r = (_aimg.search_archive(_fetcher, _board, kw, page=_page) if _archive
                      else _fetcher.search_cache(kw, _board) if _use_cache
                      else _fetcher.search_board(_board, kw))
             except Exception as e:                   # 想定外でもUIを固めない
@@ -14910,12 +14946,15 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
             self._lbl.setText(f"{result.count}件 / {result.thread_count}スレ"
                               f"　{result.scanned}スレを走査{_cut}")
         elif result.source == "aimg_archive":
-            self._lbl.setText(f"過去ログ {result.count}スレ（全{result.scanned:,}スレ）")
+            self._arch_page = int(getattr(result, "page", 1) or 1)
+            self._lbl.setText(f"過去ログ {result.count}スレ（全{result.scanned:,}スレ・"
+                              f"{self._arch_page}/{int(getattr(result, 'total_pages', 1) or 1):,}ページ）")
         else:
             _cut = ("（途中で打ち切られています）"
                     if result.source != "aimg" and result.stale_minutes() >= 10 else "")
             self._lbl.setText(f"{result.count}件 / {result.thread_count}スレ{_cut}")
         self._render()
+        self._update_page_buttons()
         self.title_changed.emit(self.tab_label())
         self.status_info.emit({
             'view': self,

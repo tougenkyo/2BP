@@ -3820,12 +3820,17 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
     err    = getattr(result, "error", "") or ""
     op_info = getattr(result, "op_info", None) or {}
 
+    # 結果の板。ふつうは検索した板だけだが、あいもげの「総合」では結果ごとに板が違う
+    # （NG・削除依頼の記録は本当の板の URL で残っているので、その板ごとに照らす）
+    _bases = [base] + sorted({getattr(h, "board_base", "") for h in hits
+                              if getattr(h, "board_base", "")} - {base})
+
     # スレNo → 削除依頼を出したレスNo（そのレスの行にだけ印を付ける）
     _del_res: dict = {}
     for _u, _nos in (del_res_nos or {}).items():
         _us = str(_u or "")
         _m = re.search(r'res/(\d+)\.htm', _us)
-        if _m and _us.lower().startswith(base.lower()):
+        if _m and any(_us.lower().startswith(_b.lower()) for _b in _bases):
             try:
                 _del_res[int(_m.group(1))] = {int(n) for n in (_nos or [])}
             except (TypeError, ValueError):
@@ -3834,8 +3839,11 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
     # NGにしたスレ／削除依頼を出したスレの番号。
     # スレごとの依頼は「隠すリスト」に入るが、設定でそれを切っている人もいる。
     # その場合もレス側の記録にスレ自身の番号が残るので、そちらも見る。
-    _ng_nos  = _sr_board_nos(ng_urls,  base)
-    _del_nos = _sr_board_nos(del_urls, base)
+    _ng_nos: set = set()
+    _del_nos: set = set()
+    for _b in _bases:
+        _ng_nos  |= _sr_board_nos(ng_urls,  _b)
+        _del_nos |= _sr_board_nos(del_urls, _b)
     _del_nos |= {_t for _t, _ns in _del_res.items() if _t in _ns}
     # 出さない組。NGが先。両方に当たるスレを二重に数えない
     _hide_ng  = set() if show_ng  else _ng_nos
@@ -3882,8 +3890,14 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
                       f'{_html.escape(_t_hi)}'
                       f'（No.{result.first_no} 〜 No.{result.last_no}）')
         if is_arch:
-            head.append(f'<div class="sr-range">全{result.scanned:,}スレのうち、'
-                        f'新しい{result.count}スレ</div>')
+            _pg = int(getattr(result, "page", 1) or 1)
+            _tp = int(getattr(result, "total_pages", 1) or 1)
+            if _pg <= 1:
+                head.append(f'<div class="sr-range">全{result.scanned:,}スレのうち、'
+                            f'新しい{result.count}スレ（{_pg}/{_tp:,}ページ）</div>')
+            else:
+                head.append(f'<div class="sr-range">全{result.scanned:,}スレのうち、'
+                            f'新しい方から{_pg}ページ目の{result.count}スレ（{_pg}/{_tp:,}ページ）</div>')
         else:
             head.append(f'<div class="sr-range">{result.count}件 / '
                         f'{result.thread_count}スレ{_scan}</div>')

@@ -2157,21 +2157,39 @@ class MainWindow(QMainWindow):
         view.thread_loaded.connect(lambda _n, _c: _update_mode())
         view.load_thread(board, no, open_mode=_open_mode)
 
+    def _bg_board_for_url(self, url: str):
+        """裏で開くスレの板。(板, 板のタブが無くても開いてよいか)。分からなければ (None, False)。
+
+        あいもげの板は「板名＋本当の板の URL」で作る（以前はふたばの形で切り出していたので
+        https://nijiurachan.net/b/ になり、板と合わずに何も開かなかった）。あいもげの総合
+        （全板）から開く時は、そのスレの板のタブがまだ無いのがふつうなので、裏で板のタブを作る"""
+        import futaba2b_aimg as _aimg
+        board = self._find_board_by_url(url)
+        if _aimg.is_aimg_url(url):
+            if not board:
+                _sl = _aimg.slug_of(url)
+                board = BoardInfo(name=_aimg.board_name(_sl), url=_aimg.board_url(_sl))
+            return board, True
+        if not board:
+            m = re.match(r"(https?://[^/]+/[^/]+/)", url)
+            if not m:
+                return None, False
+            board = BoardInfo(name="", url=m.group(1))
+        return board, False
+
     def _open_thread_url_bg(self, url: str, target_res: int = 0):
         """スレをバックグラウンドタブで開く (現在タブを切り替えない)
         target_res: 読み終わったらそのレスの位置にしておく（0=しない）"""
-        board = self._find_board_by_url(url)
+        board, _may_create = self._bg_board_for_url(url)
         if not board:
-            m = re.match(r"(https?://[^/]+/[^/]+/)", url)
-            if m: board = BoardInfo(name="", url=m.group(1))
-            else: return
-        # 板タブが現在 _outer_tabs に存在しない場合は開かない
+            return
+        # 板タブが現在 _outer_tabs に存在しない場合は開かない（あいもげは除く）
         _board_open = any(
             isinstance(self._outer_tabs.widget(i), BoardPane)
             and self._outer_tabs.widget(i)._board.url == board.url
             for i in range(self._outer_tabs.count())
         )
-        if not _board_open: return
+        if not _board_open and not _may_create: return
         m = re.search(r"/res/(\d+)", url)
         if not m: return
         no = int(m.group(1))
@@ -2182,17 +2200,15 @@ class MainWindow(QMainWindow):
         """スレをBGで開き、読込後に表示モードを切り替える"""
         _mode_map = {0: '', 1: 'image', 2: 'quote'}
         _open_mode = _mode_map.get(mode, '')
-        board = self._find_board_by_url(url)
+        board, _may_create = self._bg_board_for_url(url)
         if not board:
-            m = re.match(r"(https?://[^/]+/[^/]+/)", url)
-            if m: board = BoardInfo(name="", url=m.group(1))
-            else: return
+            return
         _board_open = any(
             isinstance(self._outer_tabs.widget(i), BoardPane)
             and self._outer_tabs.widget(i)._board.url == board.url
             for i in range(self._outer_tabs.count())
         )
-        if not _board_open: return
+        if not _board_open and not _may_create: return
         m = re.search(r"/res/(\d+)", url)
         if not m: return
         no = int(m.group(1))
