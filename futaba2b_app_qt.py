@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.580"
+APP_VER = "0.9.581"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -1997,6 +1997,9 @@ _THREAD_HOVER_ZOOM_JS = r"""(function(){
         return u;
     }
     W._hzLeave = function() { if (cur) { cur = null; send('imgHoverLeave'); } };
+    /* Python 側の見張り（_HoverWatch）が窓を閉じた時に、乗っている画像の覚えを消す
+       （残っていると、同じ画像に乗り直しても「乗った」を送らない） */
+    W._hzReset = function() { cur = null; };
     W._hzOver = function(e) {
         var t = e.target;
         if (t === cur) return;
@@ -2019,6 +2022,111 @@ _THREAD_HOVER_ZOOM_JS = r"""(function(){
     window.addEventListener('scroll', W._hzLeave, true);
     window.addEventListener('blur', W._hzLeave, true);
 })();"""
+
+
+def _hover_cursor_pos():
+    """カーソルの画面上の位置（_HoverWatch 用。確認で差し替えられるよう関数にしておく）"""
+    from PySide6.QtGui import QCursor
+    return QCursor.pos()
+
+
+class _HoverWatch(QObject):
+    """オンマウス拡大の窓が出ている間、カーソルの下がまだ同じ物かを見張る。
+
+    拡大の窓はページからの「離れた」の知らせで閉じるが、カーソルを乗せたまま
+    その画像・セルが消えると（自動更新や描き直しでページの中身が入れ替わった・
+    レスのポップアップごと消えた・ページを読み込み直した等）知らせが来ず、
+    窓が残り続けていた。出ている間は 0.25 秒ごとに次を見て、違えば閉じる:
+      ・その表示が隠れた／窓が最小化された
+      ・カーソルが表示（ページ）の外にある
+      ・カーソルの下の要素が、拡大している物と違う（ページに聞く）
+    at_js(x, y) はページの座標でカーソルの下の物を返す JS（文字列）を作る関数。
+    """
+    INTERVAL_MS = 250
+
+    def __init__(self, owner, view_fn, at_js, on_lost):
+        super().__init__(owner)
+        self._owner = owner
+        self._view_fn = view_fn
+        self._at_js = at_js
+        self._on_lost = on_lost
+        self._want = ""
+        self._gen = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.INTERVAL_MS)
+        self._timer.timeout.connect(self.check)
+
+    def start(self, want: str) -> None:
+        self._want = want or ""
+        self._gen += 1
+        if self._want:
+            self._timer.start()
+            self.check()
+
+    def stop(self) -> None:
+        self._want = ""
+        self._gen += 1
+        self._timer.stop()
+
+    def _lost(self) -> None:
+        self.stop()
+        try:
+            self._on_lost()
+        except RuntimeError:
+            pass
+
+    def check(self) -> None:
+        want, gen = self._want, self._gen
+        if not want:
+            self._timer.stop()
+            return
+        try:
+            owner = self._owner
+            win = owner.window()
+            # 2BP 以外のアプリを使っている時は見ない（裏の 2BP の上でも拡大は出せる。
+            # 別のアプリへ移った瞬間はページの blur の知らせで閉じる）
+            if not owner.isVisible() or win.isMinimized():
+                self._lost()
+                return
+            view = self._view_fn()
+            if view is None:
+                self._lost()
+                return
+            local = view.mapFromGlobal(_hover_cursor_pos())
+            if not view.rect().contains(local):
+                self._lost()
+                return
+            try:
+                z = float(view.zoomFactor()) or 1.0
+            except Exception:
+                z = 1.0
+            js = self._at_js(local.x() / z, local.y() / z)
+        except RuntimeError:
+            self._timer.stop()      # 閉じる途中
+            return
+
+        def _cb(r, _w=want, _g=gen):
+            if _g != self._gen or _w != self._want:
+                return              # その間に別の物へ移った・閉じた
+            if not isinstance(r, str) or r != _w:
+                self._lost()
+        _safe_run_js(view, js, _cb)
+
+
+def _thread_hover_at_js(x: float, y: float) -> str:
+    """スレの拡大の見張り: カーソルの下の画像の拡大する URL（_THREAD_HOVER_ZOOM_JS と同じ取り方）"""
+    return ("(function(x,y){var t=document.elementFromPoint(x,y);"
+            "if(!t||t.tagName!=='IMG')return '';"
+            "var u=t.getAttribute('data-full')||'';"
+            "if(!u&&t.classList.contains('ul-thumb'))u=t.getAttribute('src')||'';"
+            "return u;})(%.1f,%.1f)" % (x, y))
+
+
+def _catalog_hover_at_js(x: float, y: float) -> str:
+    """カタログの拡大の見張り: カーソルの下のセルのスレの URL"""
+    return ("(function(x,y){var t=document.elementFromPoint(x,y);"
+            "var c=t&&t.closest?t.closest('[data-url]'):null;"
+            "return c?(c.getAttribute('data-url')||''):'';})(%.1f,%.1f)" % (x, y))
 
 
 def _quote_tree_links(res_list: list) -> tuple:
@@ -11406,7 +11514,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         画像のオンマウス拡大もここで閉じる（隠れたページからは「離れた」が来ない）。"""
         super().hideEvent(event)
         try:
-            self._on_img_hover_leave()
+            self._hz_watch_lost()   # 閉じて、乗っている画像の覚えも消す（戻ってきた時に乗り直せるよう）
         except (RuntimeError, AttributeError):
             pass                # 終了の途中で窓が先に消えている
         keep_page_awake(self, getattr(self, "_page", None))
@@ -11543,8 +11651,29 @@ class ThreadView(_MouseGestureMixin, QWidget):
         p.move(x, y)
         p.show()
         p.raise_()
+        # 出ている間、カーソルの下がまだこの画像かを見張る（画像が消えると
+        # ページから「離れた」が来ず、窓が残り続けていた）
+        _p = getattr(self, "_hz_pending", None)
+        if _p:
+            self._hz_watcher().start(_p[0])
+
+    def _hz_watcher(self):
+        w = getattr(self, "_hz_watch", None)
+        if w is None:
+            w = _HoverWatch(self, lambda: getattr(self, "_view", None),
+                            _thread_hover_at_js, self._hz_watch_lost)
+            self._hz_watch = w
+        return w
+
+    def _hz_watch_lost(self):
+        """見張りが「もう乗っていない」と見た → 閉じて、ページ側の覚えも消す"""
+        self._on_img_hover_leave()
+        _safe_run_js(getattr(self, "_view", None), "window._hzReset&&window._hzReset()")
 
     def _hz_hide_popup(self):
+        w = getattr(self, "_hz_watch", None)
+        if w is not None:
+            w.stop()
         p = getattr(self, "_hz_popup", None)
         if p is not None:
             p.hide()
@@ -13020,6 +13149,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
             self._hover_popup.move(px, py)
             self._hover_popup.show()
             self._hover_popup.raise_()
+            self._cat_hover_watcher().start(url)
 
         # ホバーの世代を進める。カタログ上でマウスを速く動かすと複数セルの画像
         # ロードが並行し、遅れて届いた「前のセル」の画像がそのまま表示されて
@@ -13047,6 +13177,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
                     self._hover_img_ready.emit(data, cursor_pos, _s)
                 except Exception:
                     pass
+            self._hover_url = url          # 画像を出した時の見張りに使う
             _th.Thread(target=_load_img, daemon=True).start()
 
     def _show_hover_img(self, data: bytes, cursor_pos, seq: int = -1):
@@ -13076,9 +13207,23 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._hover_img_popup.move(px, py)
         self._hover_img_popup.show()
         self._hover_img_popup.raise_()
+        # 出ている間、カーソルの下がまだこのセルかを見張る（カタログが描き直されると
+        # セルから「離れた」が来ず、窓が残り続けていた）
+        self._cat_hover_watcher().start(getattr(self, "_hover_url", ""))
+
+    def _cat_hover_watcher(self):
+        w = getattr(self, "_cat_hover_watch", None)
+        if w is None:
+            w = _HoverWatch(self, lambda: getattr(self, "_view", None),
+                            _catalog_hover_at_js, self._on_cat_hover_leave)
+            self._cat_hover_watch = w
+        return w
 
     def _on_cat_hover_leave(self):
         """カタログエントリからマウスアウト：ポップアップ非表示"""
+        _w = getattr(self, "_cat_hover_watch", None)
+        if _w is not None:
+            _w.stop()
         self._hovering = False
         # 待機中の表示予約を取り消す（離れた後に出てこないように）
         _t = getattr(self, "_hover_timer", None)
