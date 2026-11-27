@@ -927,6 +927,7 @@ class AppSettings:
         self.video_window_on_top: bool     = False   # 動画ウインドウを他のウインドウより前面に
         self.video_volume: int             = 80      # 動画音量 (0-100)
         self.video_save_panel_open: bool   = False   # 動画プレーヤーの保存先パネルを開いておく
+        self.video_loop: bool              = True    # 動画を最後まで再生したら頭から繰り返す（動画の窓・画像タブ）
         self.update_skip_css: bool         = True    # アップデート時にCSSを上書きしない
         self.update_skip_theme: bool       = True    # アップデート時に書き換えたtheme.jsonを上書きしない
         # [表示]
@@ -1467,7 +1468,7 @@ class AppSettings:
                 ("catalog_sort_desc", False),
                 ("img_overlay_res", False), ("img_overlay_info", False),
                 ("image_window_on_top", False), ("video_window_on_top", False),
-                ("video_volume", 80), ("video_save_panel_open", False),
+                ("video_volume", 80), ("video_save_panel_open", False), ("video_loop", True),
                 ("update_skip_css", True), ("update_skip_theme", True),
                 ("image_resize_use", True), ("image_resize_size", 200),
                 ("show_image_external", False), ("disp_ikioi", False),
@@ -1755,7 +1756,7 @@ class AppSettings:
             # 保存しても起動のたびに既定へ戻る（レス・情報チェックが戻らなかった）
             "img_overlay_res", "img_overlay_info",
             "image_window_on_top", "video_window_on_top",
-            "video_volume", "video_save_panel_open", "update_skip_css",
+            "video_volume", "video_save_panel_open", "video_loop", "update_skip_css",
             "update_skip_theme",
             "image_resize_use", "image_resize_size", "show_image_external",
             "disp_ikioi", "show_self_res_mark", "delete_key", "board_start_action", "url_count",

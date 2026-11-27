@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.577"
+APP_VER = "0.9.578"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -6029,6 +6029,48 @@ def set_window_on_top(win, on: bool) -> bool:
         return False
 
 
+def _video_loop_setting(settings) -> bool:
+    """動画のループ（動画の窓・画像タブで共通）。設定が無ければ繰り返す"""
+    return bool(getattr(settings, "video_loop", True)) if settings is not None else True
+
+
+def _save_video_loop_setting(settings, on: bool):
+    if settings is None:
+        return
+    try:
+        settings.video_loop = bool(on)
+        settings.save()
+    except Exception:
+        pass
+
+
+def _apply_video_loop(player, on: bool):
+    """QMediaPlayer に繰り返しを当てる。
+    再生の途中で入れた時はその回の終わりで止まってしまう（Qt 6.11 で確認）ので、
+    止まった時は _video_loop_restart で頭から再生し直す"""
+    if player is None:
+        return
+    try:
+        from PySide6.QtMultimedia import QMediaPlayer as _MP
+        player.setLoops(_MP.Loops.Infinite if on else _MP.Loops.Once)
+    except Exception:
+        pass
+
+
+def _video_loop_restart(player, status, on: bool):
+    """最後まで再生して止まった時、ループが入っていれば頭から再生し直す"""
+    if not on or player is None:
+        return
+    try:
+        from PySide6.QtMultimedia import QMediaPlayer as _MP
+        if status != _MP.MediaStatus.EndOfMedia:
+            return
+        player.setPosition(0)
+        player.play()
+    except Exception:
+        pass
+
+
 class VideoPlayerWindow(QWidget):
     """QMediaPlayer を使ったネイティブ動画再生ウィンドウ。
     fetcher が渡された場合はキャッシュ確認後にダウンロードして再生
@@ -6134,6 +6176,13 @@ class VideoPlayerWindow(QWidget):
         bl.addWidget(vol)
         self._vol_slider = vol
 
+        # ── 「ループ」チェック（終わったら頭から繰り返す・画像タブと共通の設定）──
+        self._loop_chk = QCheckBox("ループ", bar)
+        self._loop_chk.setToolTip("動画を最後まで再生したら頭から繰り返す")
+        self._loop_chk.setChecked(_video_loop_setting(self._settings))
+        self._loop_chk.toggled.connect(self._on_loop_toggled)
+        bl.addWidget(self._loop_chk)
+
         # ── 「前面」チェック（このウインドウをブラウザより前に出しておく）──
         self._ontop_chk = QCheckBox("前面", bar)
         self._ontop_chk.setToolTip("この動画ウインドウを他のウインドウより前面に出しておく")
@@ -6198,6 +6247,9 @@ class VideoPlayerWindow(QWidget):
         self._player.positionChanged.connect(self._on_pos)
         self._player.durationChanged.connect(self._on_dur)
         self._player.errorOccurred.connect(self._on_err)
+        _apply_video_loop(self._player, self._loop_chk.isChecked())
+        self._player.mediaStatusChanged.connect(
+            lambda st: _video_loop_restart(self._player, st, self._loop_chk.isChecked()))
 
         self._dur     = 0
         self._seeking = False
@@ -6497,6 +6549,11 @@ class VideoPlayerWindow(QWidget):
         QMessageBox.warning(self, "動画エラー",
                             f"再生できません:\n{error_string}\n\n"
                             "GStreamer 等のコーデックが不足している可能性があります。")
+
+    def _on_loop_toggled(self, checked: bool):
+        """「ループ」チェック → 再生中の動画にも当て、設定へ保存（画像タブと共通）"""
+        _apply_video_loop(getattr(self, "_player", None), bool(checked))
+        _save_video_loop_setting(self._settings, bool(checked))
 
     def _on_ontop_toggled(self, checked: bool):
         """「前面」チェック → このウインドウの前面固定を切り替えて設定へ保存"""
@@ -17304,6 +17361,12 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         mb.addWidget(mp_vol)
         self._mp_vol = mp_vol
         self._mp_vol.valueChanged.connect(self._on_vol_changed)
+        # ループ（動画の窓と共通の設定。webm の表示にも当てる）
+        self._mp_loop_chk = QCheckBox("ループ", mp_bar)
+        self._mp_loop_chk.setToolTip("動画を最後まで再生したら頭から繰り返す")
+        self._mp_loop_chk.setChecked(_video_loop_setting(self._settings_ref))
+        self._mp_loop_chk.toggled.connect(self._mp_on_loop_toggled)
+        mb.addWidget(self._mp_loop_chk)
         mp_lay.addWidget(mp_bar)
         lay.addWidget(self._mp_ctr, 1)
 
@@ -17725,6 +17788,15 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         self._mp_player.playbackStateChanged.connect(self._mp_on_state)
         self._mp_player.positionChanged.connect(self._mp_on_pos)
         self._mp_player.durationChanged.connect(self._mp_on_dur)
+        # ループ: 動画の窓で切り替えていればそちらに合わせてから当てる
+        self._mp_loop_chk.blockSignals(True)
+        self._mp_loop_chk.setChecked(_video_loop_setting(self._settings_ref))
+        self._mp_loop_chk.blockSignals(False)
+        _apply_video_loop(self._mp_player, self._mp_loop_chk.isChecked())
+        _pl = self._mp_player
+        self._mp_player.mediaStatusChanged.connect(
+            lambda st, p=_pl: _video_loop_restart(
+                p, st, self._mp_loop_chk.isChecked() and self.isVisible()))
 
         # QVideoWidget を _mp_ctr の先頭に挿入（ローディングラベルの上）
         print("[VID] step4: QVideoWidget", flush=True)
@@ -18019,7 +18091,8 @@ class ImageTabView(_MouseGestureMixin, QWidget):
             self._view.setHtml(
                 f'<html><head><style>{base_css}</style>'
                 f'<script>{_vid_js}</script></head>'
-                f'<body><video src="{url}" controls autoplay loop>'
+                f'<body><video src="{url}" controls autoplay'
+                f'{" loop" if _video_loop_setting(self._settings_ref) else ""}>'
                 f'お使いのブラウザは動画に対応していません</video></body></html>',
                 self._html_base())
             # フィットはインラインJSで処理するため pending は立てない
@@ -18927,6 +19000,11 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         if self._settings_ref:
             self._settings_ref.video_volume = v
             self._settings_ref.save()
+
+    def _mp_on_loop_toggled(self, checked: bool):
+        """「ループ」チェック → 再生中の mp4 に当て、設定へ保存（動画の窓と共通）"""
+        _apply_video_loop(self._mp_player, bool(checked))
+        _save_video_loop_setting(self._settings_ref, bool(checked))
 
     def _read_image_bytes(self, url: str) -> bytes | None:
         """画像の実体を取得する。ローカルキャッシュ優先→file://→data:→リモート。
