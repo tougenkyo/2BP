@@ -1120,11 +1120,12 @@ class MainWindow(QMainWindow):
         別々に書いていた頃は、履歴から開いた時・「カタログを開く」で作り直した
         時のカタログだけ、スレタブの水色（新着）・隔離スレのオレンジ・自動更新
         ボタンがつながっていなかった。"""
-        cat_view.thread_open.connect(self._open_thread_url)
-        cat_view.thread_open_bg.connect(self._open_thread_url_bg)
-        cat_view.thread_open_mode.connect(self._open_thread_url_mode)
-        cat_view.thread_open_bg_mode.connect(self._open_thread_url_bg_mode)
-        cat_view.reverse_ng_open.connect(self._open_reverse_ng_thread)
+        # 総合（全板）のカタログから開くスレは、総合の板の中に開く（_hosted）
+        cat_view.thread_open.connect(self._hosted(pane, self._open_thread_url))
+        cat_view.thread_open_bg.connect(self._hosted(pane, self._open_thread_url_bg))
+        cat_view.thread_open_mode.connect(self._hosted(pane, self._open_thread_url_mode))
+        cat_view.thread_open_bg_mode.connect(self._hosted(pane, self._open_thread_url_bg_mode))
+        cat_view.reverse_ng_open.connect(self._hosted(pane, self._open_reverse_ng_thread))
         cat_view.status_info.connect(self._on_thread_status)
         cat_view.error_band_changed.connect(
             lambda text, p=pane: self._broadcast_error_band(p, text))
@@ -1135,7 +1136,68 @@ class MainWindow(QMainWindow):
         cat_view.auto_refresh_requested.connect(
             lambda v=cat_view: self._open_ar_dialog(v))
 
+    # ── あいもげ総合（全板）の中でスレを開く ───────────────────────────────
+    # 総合のカタログ・検索の各スレは、本当の板（二次元裏など）のスレ。以前はその板の
+    # 板タブを探して（無ければ作って）そこに開いていたので、総合から開くたびに板タブが
+    # 増えた。今は総合の板の中のタブとして開く（スレの読み込み・返信は本当の板で行う）。
+    # _thread_host に総合の板ペインが入っている間は、あいもげの板のスレを開く所が
+    # 全部その板ペインを使う（_get_or_create_board_tab）。
+
+    def _with_host(self, host, fn, *args):
+        """host（総合の板ペイン）の中にスレを開くようにして fn を呼ぶ"""
+        prev = getattr(self, "_thread_host", None)
+        self._thread_host = host
+        try:
+            return fn(*args)
+        finally:
+            self._thread_host = prev
+
+    def _hosted(self, pane, fn):
+        """pane が総合の板ペインなら、そこから開くスレをその中に開く版の fn を返す
+        （ほかの板ペインなら fn をそのまま返す＝今まで通り）"""
+        import futaba2b_aimg as _aimg
+        if pane is None or not _aimg.is_mix(getattr(pane, "_board", None)):
+            return fn
+        return lambda *a: self._with_host(pane, fn, *a)
+
+    @staticmethod
+    def _same_thread(w, pane, board: BoardInfo, no: int) -> bool:
+        """板ペイン pane のタブ w が、板 board の No.no のスレか。
+        総合の板には別々の板のスレが入るので、板も比べる（ほかの板は今まで通り No だけ）"""
+        import futaba2b_aimg as _aimg
+        if not isinstance(w, ThreadView) or getattr(w, "_thread_no", None) != no:
+            return False
+        if not _aimg.is_mix(getattr(pane, "_board", None)):
+            return True
+        wb = getattr(w, "_board", None)
+        return wb is None or wb.base_url == board.base_url
+
+    def _pane_for_thread(self, board: BoardInfo, no: int, activate: bool = True) -> "BoardPane | None":
+        """スレを開く板ペイン。あいもげのスレがもう開いているなら（総合の中でも）その板ペイン"""
+        import futaba2b_aimg as _aimg
+        if _aimg.is_aimg_board(board) and not _aimg.is_mix(board):
+            for i in range(self._outer_tabs.count()):
+                p = self._outer_tabs.widget(i)
+                if not isinstance(p, BoardPane):
+                    continue
+                if not (_aimg.is_mix(p._board) or p._board.base_url == board.base_url):
+                    continue
+                if any(self._same_thread(p.widget(k), p, board, no) for k in range(p.count())):
+                    if activate:
+                        self._outer_tabs.setCurrentIndex(i)
+                    return p
+        return self._get_or_create_board_tab(board, activate=activate)
+
     def _get_or_create_board_tab(self, board: BoardInfo, activate: bool = True) -> "BoardPane | None":
+        host = getattr(self, "_thread_host", None)
+        if host is not None:
+            import futaba2b_aimg as _aimg
+            if _aimg.is_aimg_board(board) and not _aimg.is_mix(board):
+                _hi = self._outer_tabs.indexOf(host)
+                if _hi >= 0:
+                    if activate:
+                        self._outer_tabs.setCurrentIndex(_hi)
+                    return host
         for i in range(self._outer_tabs.count()):
             w = self._outer_tabs.widget(i)
             if isinstance(w, BoardPane) and w._board.url == board.url:
@@ -1292,10 +1354,13 @@ class MainWindow(QMainWindow):
         if _aimg.parse_web_thread_url(url)[1]:
             # あいもげのサイトのスレの URL（/b/{板}/thread/{UUID}）。スレ本文の No を
             # 調べてから開く（通信するので裏で）
-            def _resolve(u=url, t=target_res):
+            _host = getattr(self, "_thread_host", None)   # 総合の中から開いた時はそこへ
+
+            def _resolve(u=url, t=target_res, h=_host):
                 tu = _aimg.resolve_web_thread(self._fetcher, u)
                 if tu:
-                    self._main_thread_call.emit(lambda: self._open_thread_url(tu, t))
+                    self._main_thread_call.emit(
+                        lambda: self._with_host(h, self._open_thread_url, tu, t))
                 else:
                     self._main_thread_call.emit(
                         lambda: self._st_log.setText(f"スレを開けませんでした: {u}"))
@@ -1354,10 +1419,10 @@ class MainWindow(QMainWindow):
                      target_res: int = 0):
         """open_mode_override: None=設定に従う / ''=通常モード強制 / 'image' / 'quote'
         target_res: 表示後にそのレスまでスクロールする（0=しない）"""
-        inner = self._get_or_create_board_tab(board)
+        inner = self._pane_for_thread(board, no)
         for i in range(inner.count()):
             w = inner.widget(i)
-            if isinstance(w, ThreadView) and w._thread_no == no:
+            if self._same_thread(w, inner, board, no):
                 self._select_tab_no_reload(inner, i)
                 # 見せたいレスが指定されている時は読み直さない。見たいのは
                 # そのレスであって最新の状態ではないし、読み直すと位置合わせが
@@ -1375,7 +1440,7 @@ class MainWindow(QMainWindow):
             lambda qno, qt, b=board, n=no: self._open_reply(b, n, qno, qt))
         view.open_image_tab.connect(self._open_image_tab)
         view.open_image_tab_bg.connect(self._open_image_tab_bg)
-        view.open_thread_url_requested.connect(self._open_thread_url)
+        view.open_thread_url_requested.connect(self._hosted(inner, self._open_thread_url))
         view.status_info.connect(self._on_thread_status)
         # 更新後のimg_listを同inner内の画像タブに反映
         def _on_img_list_updated(img_list, _inner=inner, _src_view=view):
@@ -2066,16 +2131,22 @@ class MainWindow(QMainWindow):
         if not m: return
         base = m.group(1); no = int(m.group(2))
         board = None
+        import futaba2b_aimg as _aimg
+        if _aimg.is_aimg_url(url):
+            # あいもげの板はふたばの形では切り出せない（https://nijiurachan.net/b/ になる）
+            board, _ = self._bg_board_for_url(url)
         for i in range(self._outer_tabs.count()):
+            if board is not None:
+                break
             w = self._outer_tabs.widget(i)
             if isinstance(w, BoardPane) and url.startswith(w._board.base_url):
                 board = w._board; break
         if not board:
             board = BoardInfo(name="", url=base + "futaba.htm")
-        inner = self._get_or_create_board_tab(board)
+        inner = self._pane_for_thread(board, no)
         for i in range(inner.count()):
             w = inner.widget(i)
-            if isinstance(w, ThreadView) and w._thread_no == no:
+            if self._same_thread(w, inner, board, no):
                 self._select_tab_no_reload(inner, i); w.reload_thread(); return
         from futaba2b_app_qt import ThreadView as _TV
         view = _TV(self._fetcher, self._settings, inner)
@@ -2084,7 +2155,7 @@ class MainWindow(QMainWindow):
             lambda qno, qt, b=board, n=no: self._open_reply(b, n, qno, qt))
         view.open_image_tab.connect(self._open_image_tab)
         view.open_image_tab_bg.connect(self._open_image_tab_bg)
-        view.open_thread_url_requested.connect(self._open_thread_url)
+        view.open_thread_url_requested.connect(self._hosted(inner, self._open_thread_url))
         view.status_info.connect(self._on_thread_status)
         def _on_img_list_updated_m(img_list, _inner=inner, _sv=view):
             for i in range(_inner.count()):
@@ -2161,8 +2232,8 @@ class MainWindow(QMainWindow):
         """裏で開くスレの板。(板, 板のタブが無くても開いてよいか)。分からなければ (None, False)。
 
         あいもげの板は「板名＋本当の板の URL」で作る（以前はふたばの形で切り出していたので
-        https://nijiurachan.net/b/ になり、板と合わずに何も開かなかった）。あいもげの総合
-        （全板）から開く時は、そのスレの板のタブがまだ無いのがふつうなので、裏で板のタブを作る"""
+        https://nijiurachan.net/b/ になり、板と合わずに何も開かなかった）。あいもげの板は
+        板のタブが無くても開く（総合（全板）から開く時は _thread_host で総合の板の中へ）"""
         import futaba2b_aimg as _aimg
         board = self._find_board_by_url(url)
         if _aimg.is_aimg_url(url):
@@ -2212,10 +2283,10 @@ class MainWindow(QMainWindow):
         m = re.search(r"/res/(\d+)", url)
         if not m: return
         no = int(m.group(1))
-        pane = self._get_or_create_board_tab(board, activate=False)
+        pane = self._pane_for_thread(board, no, activate=False)
         for i in range(pane.count()):
             w = pane.widget(i)
-            if isinstance(w, ThreadView) and getattr(w, '_thread_no', None) == no:
+            if self._same_thread(w, pane, board, no):
                 return
         view = ThreadView(self._fetcher, self._settings, pane)
         view._from_restore = bool(getattr(self, "_restoring_tabs", False))
@@ -2223,7 +2294,7 @@ class MainWindow(QMainWindow):
             lambda qno, qt, b=board, n=no: self._open_reply(b, n, qno, qt))
         view.open_image_tab.connect(self._open_image_tab)
         view.open_image_tab_bg.connect(self._open_image_tab_bg)
-        view.open_thread_url_requested.connect(self._open_thread_url)
+        view.open_thread_url_requested.connect(self._hosted(pane, self._open_thread_url))
         view.status_info.connect(self._on_thread_status)
         def _on_img_list_updated_bg(img_list, _p=pane, _sv=view):
             for i in range(_p.count()):
@@ -2422,11 +2493,11 @@ class MainWindow(QMainWindow):
         view = BoardSearchView(self._fetcher, self._settings, pane)
         view.set_board(board)
         view.set_del_queue(self._del_queue)
-        view.thread_open.connect(self._open_thread_url)
-        view.thread_open_bg.connect(self._open_thread_url_bg)
-        view.thread_open_at.connect(self._open_thread_url_at)
-        view.thread_open_at_bg.connect(
-            lambda u, n: self._open_thread_url_bg(u, n))
+        view.thread_open.connect(self._hosted(pane, self._open_thread_url))
+        view.thread_open_bg.connect(self._hosted(pane, self._open_thread_url_bg))
+        view.thread_open_at.connect(self._hosted(pane, self._open_thread_url_at))
+        view.thread_open_at_bg.connect(self._hosted(
+            pane, lambda u, n: self._open_thread_url_bg(u, n)))
         view.status_info.connect(self._on_thread_status)
         view.title_changed.connect(
             lambda t, _p=pane, _v=view: self._set_search_tab_text(_p, _v, t))
@@ -2979,9 +3050,24 @@ class MainWindow(QMainWindow):
             # メニューでは（自動閉）と付けるか、別のサブメニューに分ける。
             # 分ける設定の時は Ctrl+Shift+T の対象からも外す。
             _auto = bool(getattr(view, "_auto_closed", False))
+            # 総合（全板）の中で開いていたスレは、開き直す時も総合の中へ
+            _extra = {}
+            import futaba2b_aimg as _aimg
+            for ti in range(self._outer_tabs.count()):
+                pane = self._outer_tabs.widget(ti)
+                if not (isinstance(pane, BoardPane)
+                        and _aimg.is_mix(getattr(pane, "_board", None))):
+                    continue
+                try:
+                    _inside = pane.indexOf(view) >= 0
+                except Exception:
+                    _inside = False
+                if _inside:
+                    _extra = {"host_url": pane._board.url}
+                    break
             self._closed_tabs.append(
                 (board.url, board.name, thread_no, thread_url, label, _auto,
-                 "thread", {}))
+                 "thread", _extra))
             self._trim_closed_tabs()
             # スレッド履歴の「最後に閉じた時間」（自分で閉じた・自動で閉じた、どちらも）
             self._mark_history_closed(board, thread_no)
@@ -3224,6 +3310,17 @@ class MainWindow(QMainWindow):
             self._st_log.setText("この項目は既に開き直されています")
             return
         board_url, board_name, thread_no, thread_url, label = entry[:5]
+        # 総合（全板）の中で開いていたスレ: 総合の板タブがあればその中へ
+        if self._entry_kind(entry) == "thread":
+            _host_url = (self._entry_extra(entry) or {}).get("host_url")
+            if _host_url:
+                for ti in range(self._outer_tabs.count()):
+                    pane = self._outer_tabs.widget(ti)
+                    if isinstance(pane, BoardPane) and pane._board.url == _host_url:
+                        self._closed_tabs.pop(idx)
+                        self._with_host(pane, self._open_thread,
+                                        BoardInfo(name=board_name, url=board_url), thread_no)
+                        return
         board_base = board_url.rsplit("/futaba.htm", 1)[0].rstrip("/") + "/"
         target_board = None
         target_pane  = None
@@ -3901,7 +3998,8 @@ class MainWindow(QMainWindow):
         if not inner: return
         w = inner.currentWidget()
         if isinstance(w, ThreadView) and inner._board:
-            self._open_reply(inner._board, w._thread_no, 0, "")
+            # 総合（全板）の中のスレは、そのスレの本当の板へ書く
+            self._open_reply(getattr(w, "_board", None) or inner._board, w._thread_no, 0, "")
 
     def _new_thread(self):
         inner = self._active_inner()
@@ -6622,7 +6720,13 @@ class MainWindow(QMainWindow):
                 if isinstance(w, CatalogView):
                     tabs_info.append({"type": "catalog", "no": 0, "pinned": is_pinned})
                 elif isinstance(w, ThreadView):
-                    tabs_info.append({"type": "thread", "no": w._thread_no, "pinned": is_pinned})
+                    _ti = {"type": "thread", "no": w._thread_no, "pinned": is_pinned}
+                    # 総合（全板）の中のスレは、どの板のスレかも覚える
+                    _wb = getattr(w, "_board", None)
+                    if _wb is not None and _wb.url != inner._board.url:
+                        _ti["board_url"] = _wb.url
+                        _ti["board_name"] = _wb.name
+                    tabs_info.append(_ti)
                 elif isinstance(w, (BoardSearchView, ImageTabView)):
                     # 終了処理の途中で呼ばれても、覚えられないタブを飛ばすだけにする
                     try:
@@ -6666,9 +6770,13 @@ class MainWindow(QMainWindow):
             # 足し戻しの時に1枚へまとめられてしまう。
             return ("search", str(t.get("keyword", "") or ""))
         try:
-            return (_ty, int(t.get("no", 0) or 0))
+            _no = int(t.get("no", 0) or 0)
         except (TypeError, ValueError):
-            return (_ty, 0)
+            _no = 0
+        if t.get("board_url"):
+            # 総合（全板）の中のスレ。別の板の同じ No と分ける
+            return (_ty, _no, str(t.get("board_url")))
+        return (_ty, _no)
 
     def _merge_pending_tabs(self, state: dict):
         """復元しきれずに終了した時、まだ開いていないタブを保存状態へ戻す。
@@ -7040,7 +7148,9 @@ class MainWindow(QMainWindow):
                     if _type == "catalog" and isinstance(wv, CatalogView):
                         return wv
                     if (_type == "thread" and isinstance(wv, ThreadView)
-                            and getattr(wv, "_thread_no", None) == _no):
+                            and getattr(wv, "_thread_no", None) == _no
+                            and (not _t.get("board_url")
+                                 or getattr(getattr(wv, "_board", None), "url", "") == _t["board_url"])):
                         return wv
                     if _type == "search" and isinstance(wv, BoardSearchView):
                         # 検索タブは何枚でも開けるので、語で見分ける
@@ -7152,13 +7262,19 @@ class MainWindow(QMainWindow):
                 if tab["type"] == "catalog":
                     self._show_board_catalog(board)
                 elif tab["type"] == "thread" and tab.get("no"):
+                    # 総合（全板）の中のスレは、そのスレの板で読み、総合の板の中に開く
+                    _host = None
+                    _tb = board
+                    if tab.get("board_url"):
+                        _tb = BoardInfo(name=tab.get("board_name", ""), url=tab["board_url"])
+                        _host = self._get_or_create_board_tab(board, activate=False)
                     if foreground:
-                        self._open_thread(board, tab["no"])
+                        self._with_host(_host, self._open_thread, _tb, tab["no"])
                     else:
                         # バックグラウンドで開く（レンダリングコスト削減・タブ位置は追加順を維持）
-                        base = board.url.rsplit("/futaba.htm", 1)[0].rstrip("/") + "/"
+                        base = _tb.url.rsplit("/futaba.htm", 1)[0].rstrip("/") + "/"
                         thread_url = f"{base}res/{tab['no']}.htm"
-                        self._open_thread_url_bg(thread_url)
+                        self._with_host(_host, self._open_thread_url_bg, thread_url)
                 elif tab["type"] == "search":
                     self._restore_search_tab(board, tab)
                 elif tab["type"] == "image":
