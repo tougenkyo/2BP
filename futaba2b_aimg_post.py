@@ -518,6 +518,8 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
          info: Optional[dict] = None) -> tuple:
     """FutabaFetcher.post_res と同じ約束で (成功したか, 文, No) を返す。"""
     slug = G.slug_of(board.base_url)
+    if G.is_mix(slug):
+        return False, f"{G.MIX_NAME}では書き込めません（スレのタブか、その板から書き込んでください）", 0
     cred_slug, tok = credential_for(slug)
     if not tok:
         if info is not None:

@@ -322,6 +322,10 @@ class MainWindow(QMainWindow):
             import futaba2b_aimg as _aimg_n
             _aimg_n.notice_hook = (
                 lambda text: self._main_thread_call.emit(lambda t=text: self._show_aimg_notice(t)))
+            # あいもげの告知（新しい重要・緊急の告知は窓で、ふつうの告知は下の欄で知らせる）
+            _aimg_n.announce_hook = (
+                lambda loud, n: self._main_thread_call.emit(
+                    lambda l=list(loud), k=n: self._on_aimg_announcements(l, k)))
         except Exception:
             pass
         # 類似画像NG: 見た目のハッシュは裏のスレッドで作るので、出来上がったら
@@ -780,6 +784,8 @@ class MainWindow(QMainWindow):
                                         triggered=self._aimg_revoke)
         sm.addAction(self._act_aimg_auth)
         sm.addAction(self._act_aimg_revoke)
+        sm.addAction(QAction("あいもげの告知を読む…", self,
+                             triggered=lambda: self._open_aimg_announcements()))
         sm.aboutToShow.connect(self._update_aimg_menu)
 
         hm = mb.addMenu("ヘルプ(&H)")
@@ -978,6 +984,8 @@ class MainWindow(QMainWindow):
             _ab = [BoardInfo(name=_n, url=_aimg.board_url(_s))
                    for _s, _n in _aimg.board_list()]
             if _ab:
+                # 全板を混ぜた「総合」を先頭に（カタログ・板内検索・過去ログが全板になる）
+                _ab.insert(0, BoardInfo(name=_aimg.MIX_NAME, url=_aimg.board_url(_aimg.MIX_SLUG)))
                 result.append(BoardCategory(name=_aimg.GROUP_NAME, boards=_ab))
         except Exception as _e:
             print(f"[AIMG] 板の一覧を出せません: {_e}")
@@ -1161,6 +1169,52 @@ class MainWindow(QMainWindow):
         self._update_placeholder_visibility()
         return pane
 
+    def _on_aimg_announcements(self, loud: list, n_new: int):
+        """新しいあいもげの告知が届いた時"""
+        if loud:
+            self._open_aimg_announcements(loud, select_id=loud[0].get("id"))
+        elif n_new:
+            try:
+                self._st_log.setText(f"あいもげの告知が新しく{n_new}件あります（設定 →「あいもげの告知を読む」）")
+            except Exception:
+                pass
+
+    def _open_aimg_announcements(self, anns=None, select_id=None):
+        """あいもげの告知の窓（止めない窓）。告知を渡されなければ、裏で取ってから開く"""
+        import futaba2b_aimg as _aimg
+        from futaba2b_dialogs import AimgAnnouncementsDialog
+        if anns is None:
+            try:
+                self._st_log.setText("あいもげの告知を取っています…")
+            except Exception:
+                pass
+
+            def _run():
+                got, err = _aimg.fetch_announcements(self._fetcher.session)
+                if got is None:
+                    self._main_thread_call.emit(
+                        lambda e=err: QMessageBox.warning(self, "あいもげの告知", f"告知を取れませんでした。\n{e}"))
+                    return
+                _aimg.mark_announcements_seen(got)
+                self._main_thread_call.emit(lambda g=got: self._open_aimg_announcements(g, select_id))
+            threading.Thread(target=_run, daemon=True).start()
+            return
+        try:
+            self._st_log.setText("")
+        except Exception:
+            pass
+        old = getattr(self, "_aimg_ann_dlg", None)
+        try:
+            if old is not None:
+                old.close()
+        except RuntimeError:
+            pass
+        dlg = AimgAnnouncementsDialog(anns, self, select_id=select_id)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dlg.setModal(False)
+        self._aimg_ann_dlg = dlg
+        dlg.show()
+
     def _show_aimg_notice(self, text: str):
         """あいもげからの本人への知らせ。下の欄に残し、閉じるまで出しておく（止めない窓）"""
         try:
@@ -1203,7 +1257,9 @@ class MainWindow(QMainWindow):
             if isinstance(w, BoardPane) and url.startswith(w._board.base_url):
                 board = w._board; break
         if not board:
-            board = BoardInfo(name="", url=base + "futaba.htm")
+            # あいもげの板なら名前も入れておく（総合から開いた時などに板のタブ名が空にならないよう）
+            _nm = _aimg.board_name(_aimg.slug_of(url)) if _aimg.is_aimg_url(url) else ""
+            board = BoardInfo(name=_nm, url=base + "futaba.htm")
         self._open_thread(board, no, target_res=target_res)
 
     def _open_thread_url_at(self, url: str, target_res: int):
@@ -3776,6 +3832,12 @@ class MainWindow(QMainWindow):
         if not inner:
             QMessageBox.information(self, "情報", "先に板を選択してください"); return
         board = inner._board
+        import futaba2b_aimg as _aimg
+        if _aimg.is_mix(board):
+            QMessageBox.information(self, "スレッド作成",
+                                    f"{_aimg.MIX_NAME}では、スレを立てられません。\n"
+                                    "立てたい板を開いてから「スレッド作成」を押してください。")
+            return
 
         def _on_new_thread_success(new_no: int):
             if new_no:

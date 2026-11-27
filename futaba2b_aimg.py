@@ -46,6 +46,9 @@ IDS_FILE    = Path("data/aimg_ids.json")
 # 板の一覧（GET /boards の控え。起動時はこれを使い、無ければ下の既定）
 BOARDS_FILE = Path("data/aimg_boards.json")
 GROUP_NAME  = "あいもげ"
+# 全板を混ぜた「総合」（あいもげのサイトの総合カタログと同じ）。2BP の中だけの板
+MIX_SLUG    = "_mix"
+MIX_NAME    = "あいもげ総合（全板）"
 
 # 控えが無い時の板（2026-11-27 の GET /boards で defaultVisible の板）
 DEFAULT_BOARDS = [
@@ -85,6 +88,21 @@ def is_aimg_board(board) -> bool:
 def slug_of(url: str) -> str:
     m = _BASE_RE.match(url or "")
     return m.group(1) if m else ""
+
+
+def is_mix(board_or_slug) -> bool:
+    """全板を混ぜた「総合」の板か"""
+    s = board_or_slug if isinstance(board_or_slug, str) else slug_of(getattr(board_or_slug, "base_url", "") or "")
+    return s == MIX_SLUG
+
+
+def mix_slugs() -> list:
+    """総合に混ぜる板（板の一覧に出ている板。てすと板は入れない）"""
+    return [s for s, _n in board_list()]
+
+
+def board_name(slug: str) -> str:
+    return dict(board_list()).get(slug, slug)
 
 
 def board_url(slug: str) -> str:
@@ -339,36 +357,63 @@ def _expiry_text(iso: str, now: float) -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 # 本文の飾り（capabilities の pua-styled-body-v1）。私用領域の文字で
-#   U+E000 U+E1xx …… U+E001 U+E1xx
-# と囲む（ダイスの結果など）。ふたばの赤字と同じ見え方にする。
-# <font color="#ff0000"> にすると「削除されたレス」と読まれるので <s>（描画は赤字）にする。
+#   U+E000 U+E1xx …… U+E001 U+E1xx      （中の区切りは U+E200）
+# と囲む。種類（U+E1xx）ごとに見せ方を変える（あいもげの告知の「専ブラ作る方むけ」による）:
+#   U+E102 ふりがな   「地球 U+E200 ほし」→ 地球（ほし）。読みは薄い色
+#   U+E103 クイズの成績 「Score : 1/2 U+E200 ⭕️✖️」→ ［Score : 1/2 ⭕️✖️］を薄い色
+#   それ以外（U+E100 ダイスの結果など）→ ふたばの赤字と同じ見え方
+# 赤字は <font color="#ff0000"> にすると「削除されたレス」と読まれるので <s>（描画は赤字）にする。
 _PUA_OPEN  = ""
 _PUA_CLOSE = ""
+_PUA_SEP   = ""
+_PUA_RUBY  = ""
+_PUA_SCORE = ""
+_PUA_DIM   = '<font color="#8a8fb0">'
 
 
 def _pua_html(escaped: str) -> str:
     out = []
+    stack = []                       # 開いている飾りの種類（[種類, 区切りを見たか]）
     i = 0
     n = len(escaped)
-    depth = 0
     while i < n:
         c = escaped[i]
         if c in (_PUA_OPEN, _PUA_CLOSE):
-            # 飾りの種類（U+E1xx）は今は見分けず、どれも赤字にする
+            kind = ""
             if i + 1 < n and "" <= escaped[i + 1] <= "":
+                kind = escaped[i + 1]
                 i += 1
             if c == _PUA_OPEN:
-                out.append("<s>")
-                depth += 1
-            elif depth:
-                out.append("</s>")
-                depth -= 1
+                stack.append([kind, False])
+                if kind == _PUA_SCORE:
+                    out.append(_PUA_DIM + "［")
+                elif kind != _PUA_RUBY:
+                    out.append("<s>")
+            elif stack:
+                k, sep = stack.pop()
+                if k == _PUA_RUBY:
+                    if sep:
+                        out.append("）</font>")
+                elif k == _PUA_SCORE:
+                    out.append("］</font>")
+                else:
+                    out.append("</s>")
+        elif c == _PUA_SEP and stack:
+            top = stack[-1]
+            if top[0] == _PUA_RUBY and not top[1]:
+                out.append(_PUA_DIM + "（")
+                top[1] = True
+            elif top[0] == _PUA_SCORE:
+                out.append(" ")
         elif "" <= c <= "":
             pass                       # 知らない飾りの文字は出さない
         else:
             out.append(c)
         i += 1
-    out.append("</s>" * depth)
+    while stack:                       # 閉じ忘れは閉じておく
+        k, sep = stack.pop()
+        out.append(("）</font>" if sep else "") if k == _PUA_RUBY else
+                   "］</font>" if k == _PUA_SCORE else "</s>")
     return "".join(out)
 
 
@@ -394,11 +439,26 @@ def _extra_lines(post: dict) -> list:
     for i, a in enumerate(atts[1:], start=2):
         if a.get("originalUrl"):
             out.append(f"[添付{i}] {a['originalUrl']}")
+    out += news_lines(post.get("news"))
     poll = post.get("poll")
     if isinstance(poll, dict) and poll.get("options"):
         out += poll_lines(poll, post.get("_pollState"))
     out += [x for x in (post.get("_relayLines") or []) if isinstance(x, str)]
     return out
+
+
+def news_lines(news) -> list:
+    """ニュースの記事（ニュー速の自動ニューススレなど）: 配信元・ジャンル・日時と記事の URL"""
+    if not isinstance(news, dict):
+        return []
+    url = str(news.get("articleUrl") or "")
+    if not url.startswith("https://"):
+        return []
+    head = [str(news.get(k) or "").strip() for k in ("publisher", "genre")]
+    d = _parse_iso(news.get("publishedAt", ""))
+    if d is not None:
+        head.append(f"{d.astimezone(_JST):%m/%d %H:%M}")
+    return ["【ニュース】" + "・".join(x for x in head if x), url]
 
 
 def poll_closed(poll: dict, state: Optional[dict] = None, now: Optional[float] = None) -> bool:
@@ -727,6 +787,8 @@ def _remember_meta(slug: str, no: int, d: dict, tid: str = "") -> None:
             m["owner"] = bool(d.get("canShowThreadOwner"))
         if "closedAt" in d:
             m["closed"] = bool(d.get("closedAt"))
+        if "archivedAt" in d:
+            m["archived"] = bool(d.get("archivedAt"))
         if "threadRelay" in d:
             m["relay"] = d.get("threadRelay") if isinstance(d.get("threadRelay"), dict) else None
         if tid or d.get("id"):
@@ -802,6 +864,87 @@ def _get_viewer(fetcher, path: str, slug: str, timeout: float, params=None):
         if data is None and h2 and r is not None and r.status_code in (401, 422):
             data, r, err = _get_json(fetcher.session, path, slug, timeout, params=params)
     return data, r, err
+
+
+# ── あいもげの告知（GET /announcements）──────────────────────────────────
+# 運営から外部アプリへのお願い: アプリの中で告知を読めるように、重要・緊急の告知は
+# 目に留まるように（2026-11-18 の告知）。あいもげの板を開いた時に10分おきに見て、
+# 新しい重要・緊急の告知は窓で、ふつうの告知は下の欄で知らせる。
+announce_hook = None          # MainWindow が入れる: (窓で出す告知の一覧, 新しい告知の数)
+_ANN_CHECK_SEC = 600
+_ann_lock = threading.Lock()
+_ann_last = 0.0
+
+
+def _ann_file() -> Path:
+    return Path(IDS_FILE).with_name("aimg_announce.json")
+
+
+def fetch_announcements(session, limit: int = 50) -> tuple:
+    """(告知の一覧（新しい順）, エラー文)。取れなければ (None, 訳)"""
+    try:
+        d, _r, err = _get_json(session, "/announcements", "", 15, params={"limit": int(limit)})
+    except Exception as e:
+        return None, f"接続エラー: {e}"
+    if not isinstance(d, dict):
+        return None, err or "告知を取れませんでした"
+    return [a for a in d.get("announcements") or [] if isinstance(a, dict) and a.get("id") is not None], ""
+
+
+def _ann_load() -> Optional[dict]:
+    try:
+        return json.loads(_ann_file().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def mark_announcements_seen(anns) -> None:
+    """告知を読んだ（知らせた）事にする"""
+    with _ann_lock:
+        d = _ann_load() or {}
+        seen = d.get("seen") or {}
+        for a in anns or []:
+            seen[str(a.get("id"))] = str(a.get("updatedAt") or "")
+        d["seen"] = dict(list(seen.items())[-500:])
+        try:
+            _ann_file().parent.mkdir(parents=True, exist_ok=True)
+            _ann_file().write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            print(f"[AIMG] 告知の控えを書けません: {e}")
+
+
+def check_announcements(session, force: bool = False, now: Optional[float] = None) -> None:
+    """新しい告知があれば announce_hook で知らせる（10分に1回まで。どのスレッドからでも呼べる）"""
+    global _ann_last
+    with _ann_lock:
+        t = time.time() if now is None else now
+        if not force and t - _ann_last < _ANN_CHECK_SEC:
+            return
+        _ann_last = t
+    try:
+        anns, err = fetch_announcements(session)
+        if anns is None:
+            print(f"[AIMG] 告知: {err}")
+            return
+        first = _ann_load() is None
+        seen = (_ann_load() or {}).get("seen") or {}
+        new = [a for a in anns if seen.get(str(a.get("id"))) != str(a.get("updatedAt") or "")]
+        if not new:
+            return
+        loud = [a for a in new if a.get("level") in ("important", "emergency")]
+        if first:
+            # 初めての時は、ここ2日の重要・緊急の告知だけ窓で出す（古い物までは出さない）
+            lim = t - 2 * 86400
+            loud = [a for a in loud
+                    if (_parse_iso(a.get("publishedAt") or a.get("updatedAt") or "") or
+                        datetime.datetime.fromtimestamp(0, _JST)).timestamp() >= lim]
+        mark_announcements_seen(new)
+        print(f"[AIMG] 告知: 新しく{len(new)}件（窓で出す {len(loud)}件）")
+        hook = announce_hook
+        if hook:
+            hook(loud, 0 if first else len(new))
+    except Exception as e:
+        print(f"[AIMG] 告知を確かめられません: {e}")
 
 
 # ── 本人への知らせ（検閲で書き込みが消された）─────────────────────────────
@@ -897,9 +1040,12 @@ def fetch_catalog(fetcher, board, sort: int = 0):
     from futaba2b_models import CatalogEntry
     slug = slug_of(board.base_url)
     params = {"sort": _SORTS.get(sort, "bump")}
+    mix = is_mix(slug)
+    if mix:
+        params["b"] = ",".join(mix_slugs())   # 総合: 全板を1つの並びで（GET /catalog-mix）
     try:
-        data, r, err = _get_json(fetcher.session, f"/catalog/{slug}", slug,
-                                 fetcher.timeout, params=params)
+        data, r, err = _get_json(fetcher.session, "/catalog-mix" if mix else f"/catalog/{slug}",
+                                 "" if mix else slug, fetcher.timeout, params=params)
     except Exception as e:
         fetcher.last_fetch_error = f"接続エラー: {e}"
         print(f"[AIMG] カタログを取れません [{slug}]: {e}")
@@ -909,17 +1055,25 @@ def fetch_catalog(fetcher, board, sort: int = 0):
         print(f"[AIMG] カタログを取れません [{slug}]: {err}")
         return None
     fetcher.last_fetch_error = ""
+    if announce_hook:
+        # あいもげの告知（10分に1回まで。カタログの表示は待たせない）
+        threading.Thread(target=check_announcements, args=(fetcher.session,), daemon=True).start()
     now = _server_now(r)
     entries = []
-    pairs = []
+    pairs = {}                  # 板 → [(No, UUID)]
+    from futaba2b_models import BoardInfo
+    _boards = {}
     for t in data.get("threads") or []:
         op = t.get("opPost") or {}
         no = _post_no(op)
         if not no or not t.get("id"):
             continue
-        pairs.append((no, t["id"]))
+        rs = (t.get("b") or "") if mix else slug      # このスレの板（総合では1つずつ違う）
+        if not rs or rs == MIX_SLUG:
+            continue
+        pairs.setdefault(rs, []).append((no, t["id"]))
         a = _first_attachment(op)
-        thumb = to_virtual_image((a or {}).get("thumbnailUrl") or "", slug, "thumb") if a else ""
+        thumb = to_virtual_image((a or {}).get("thumbnailUrl") or "", rs, "thumb") if a else ""
         text = op.get("body", "") or ""
         text = re.sub(r"[-]", "", text)
         first = next((l.strip() for l in text.splitlines() if l.strip()), "")
@@ -931,18 +1085,24 @@ def fetch_catalog(fetcher, board, sort: int = 0):
             life = (exp - _c).total_seconds() if _c is not None else 0
             is_red = left < 3600 or (life > 0 and left < life * 0.1)
         tags = tag_names(t)
+        if mix:
+            # どの板のスレかをタグの頭に入れる（ホバーに出る・検索欄で板名でも絞れる）
+            tags = [board_name(rs)] + tags
+            if rs not in _boards:
+                _boards[rs] = BoardInfo(name=board_name(rs), url=board_url(rs))
         entries.append(CatalogEntry(
             no=no, thumb_url=thumb, res_count=int(t.get("replyCount") or 0),
-            thread_url=thread_url(slug, no), title=first[:50],
+            thread_url=thread_url(rs, no), title=first[:50],
             email="sage" if t.get("isSage") else "",
             op_id=(op.get("displayId") or "") if t.get("forceDisplayId") else "",
             is_red=is_red,
             # ホバーの本文の頭にタグを出す（セルの文字・NG は今まで通り title）
             op_comment=("".join(f"［{x}］" for x in tags) + "\n" if tags else "") + text,
-            board=board, tags=tags))
+            board=_boards.get(rs, board) if mix else board, tags=tags))
     if sort == 4:       # 少順（API は多い順だけなので逆にする）
         entries.reverse()
-    remember_ids(slug, pairs)
+    for rs, pl in pairs.items():
+        remember_ids(rs, pl)
     board.current_saved = len(entries)
     return entries
 
@@ -1324,7 +1484,7 @@ def apply_board_info(fetcher, board, online: bool = True) -> None:
     """板の情報を board に入れる（ふたばの futaba.htm から読む物の代わり）。
     見ている人数（直近30分）・添付の上限・板の注意事項。"""
     slug = slug_of(getattr(board, "base_url", "") or "")
-    if not slug:
+    if not slug or slug == MIX_SLUG:
         return
     rec = _info_for(fetcher, slug)
     pol = rec.get("policy") or {}
@@ -1414,9 +1574,13 @@ def search_board(fetcher, board, keyword: str, scope: str = "all"):
     if len(kw) > 100:
         res.error = "検索する語が長すぎます（あいもげは100字まで）"
         return res
+    mix = is_mix(slug)
+    params = {"q": kw, "scope": scope}
+    if mix:
+        params["b"] = ",".join(mix_slugs())     # 総合: 全板をまとめて（GET /search-mix）
     try:
-        data, r, err = _get_json(fetcher.session, "/search", slug, fetcher.timeout,
-                                 params={"q": kw, "scope": scope})
+        data, r, err = _get_json(fetcher.session, "/search-mix" if mix else "/search",
+                                 "" if mix else slug, fetcher.timeout, params=params)
     except Exception as e:
         res.error = f"接続エラー: {e}"
         return res
@@ -1429,24 +1593,28 @@ def search_board(fetcher, board, keyword: str, scope: str = "all"):
     except Exception:
         pass
     posts = [p for p in (data.get("posts") or []) if isinstance(p, dict)]
+    if mix:
+        posts = [p for p in posts if p.get("b") and p.get("b") != MIX_SLUG]
+    _ps = (lambda p: p.get("b")) if mix else (lambda p: slug)     # その投稿の板
     # スレの UUID → スレ本文の No
     op_no: dict = {}
     for p in posts:
         if p.get("seq") == 0 and _post_no(p):
             op_no[p.get("threadId")] = _post_no(p)
-            remember_ids(slug, [(_post_no(p), p.get("threadId"))])
+            remember_ids(_ps(p), [(_post_no(p), p.get("threadId"))])
     asked = 0
     unknown = 0
     for p in posts:
         tid = p.get("threadId") or ""
         no = _post_no(p)
+        rs = _ps(p)
         if not no or not tid:
             continue
         if tid not in op_no:
-            n = uuid_to_no(slug, tid)
+            n = uuid_to_no(rs, tid)
             if not n and asked < _SEARCH_OP_LOOKUP_MAX:
                 asked += 1
-                n = _op_no_of(fetcher, slug, tid)
+                n = _op_no_of(fetcher, rs, tid)
             op_no[tid] = n
         tno = op_no.get(tid) or 0
         if not tno:
@@ -1457,8 +1625,8 @@ def search_board(fetcher, board, keyword: str, scope: str = "all"):
         img = th = name = ""
         tw = thh = 0
         if a and a.get("originalUrl"):
-            img = to_virtual_image(a["originalUrl"], slug, "src")
-            th = to_virtual_image(a.get("thumbnailUrl") or a["originalUrl"], slug, "thumb")
+            img = to_virtual_image(a["originalUrl"], rs, "src")
+            th = to_virtual_image(a.get("thumbnailUrl") or a["originalUrl"], rs, "thumb")
             name = img.rsplit("/", 1)[-1].split("?", 1)[0]
             tw, thh = _fit(a.get("width"), a.get("height"), _RES_THUMB_MAX)
         res.hits.append(SearchHit(
@@ -1466,10 +1634,12 @@ def search_board(fetcher, board, keyword: str, scope: str = "all"):
             resto=0 if no == tno else tno,
             datetime_str=futaba_datetime(p.get("createdAt", "")),
             email="sage" if p.get("sage") else "",
+            subject=f"［{board_name(rs)}］" if mix else "",
             comment_html=_search_com_html(body),
             comment_text=body,
             image_url=img, thumb_url=th, image_name=name,
             thumb_w=tw, thumb_h=thh,
+            board_base=base_url(rs) if mix else "",
         ))
     if unknown:
         print(f"[AIMG] 検索: どのスレか分からないレス {unknown}件は出していません")
@@ -1497,9 +1667,12 @@ def search_archive(fetcher, board, keyword: str = "", page: int = 1):
     if kw:
         params["q"] = kw
         params["scope"] = "op"
+    mix = is_mix(slug)
+    if mix:
+        params["b"] = ",".join(mix_slugs())     # 総合: 全板の過去ログを1つの並びで
     try:
-        data, r, err = _get_json(fetcher.session, f"/archive/{slug}", slug, fetcher.timeout,
-                                 params=params)
+        data, r, err = _get_json(fetcher.session, "/archive-mix" if mix else f"/archive/{slug}",
+                                 "" if mix else slug, fetcher.timeout, params=params)
     except Exception as e:
         res.error = f"接続エラー: {e}"
         return res
@@ -1516,11 +1689,14 @@ def search_archive(fetcher, board, keyword: str = "", page: int = 1):
     except (TypeError, ValueError):
         res.scanned = 0
     threads = [t for t in (data.get("threads") or []) if isinstance(t, dict) and t.get("threadId")]
-    nos = {t["threadId"]: uuid_to_no(slug, t["threadId"]) for t in threads}
+    if mix:
+        threads = [t for t in threads if t.get("b") and t.get("b") != MIX_SLUG]
+    tslug = {t["threadId"]: (t.get("b") if mix else slug) for t in threads}   # スレの板
+    nos = {u: uuid_to_no(rs, u) for u, rs in tslug.items()}
     todo = [u for u, n in nos.items() if not n]
     if todo:
         with ThreadPoolExecutor(max_workers=4) as ex:
-            for u, n in zip(todo, ex.map(lambda u: _op_no_of(fetcher, slug, u), todo)):
+            for u, n in zip(todo, ex.map(lambda u: _op_no_of(fetcher, tslug[u], u), todo)):
                 nos[u] = n
     unknown = 0
     for t in threads:
@@ -1528,11 +1704,12 @@ def search_archive(fetcher, board, keyword: str = "", page: int = 1):
         if not no:
             unknown += 1
             continue
-        th = to_virtual_image(t["thumbnailUrl"], slug, "thumb") if t.get("thumbnailUrl") else ""
+        rs = tslug[t["threadId"]]
+        th = to_virtual_image(t["thumbnailUrl"], rs, "thumb") if t.get("thumbnailUrl") else ""
         tags = [str(g.get("name")) for g in (t.get("tags") or [])
                 if isinstance(g, dict) and isinstance(g.get("name"), str)]
         arc = _parse_iso(t.get("archivedAt", ""))
-        sub = f"レス{int(t.get('replyCount') or 0)}件"
+        sub = (f"［{board_name(rs)}］" if mix else "") + f"レス{int(t.get('replyCount') or 0)}件"
         if arc is not None:
             sub += f"・{arc.astimezone(_JST):%m/%d %H:%M}に過去ログへ"
         if tags:
@@ -1546,12 +1723,81 @@ def search_archive(fetcher, board, keyword: str = "", page: int = 1):
             comment_text=body,
             image_url=th, thumb_url=th,
             image_name=th.rsplit("/", 1)[-1] if th else "",
+            board_base=base_url(rs) if mix else "",
         ))
     if unknown:
         print(f"[AIMG] 過去ログ: No の分からないスレ {unknown}件は出していません")
     print(f"[AIMG] 過去ログ [{slug}] {kw!r} p{params['page']} → {len(res.hits)}件 / 全{res.scanned}"
           f"（問い合わせ {len(todo)}）")
     return res
+
+
+_IMG_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".bmp")
+
+
+def save_archive_images(fetcher, board, no: int, folder: str, progress=None) -> tuple:
+    """過去ログのスレの画像を、あいもげが配っている ZIP でまとめて取り、folder に置く。
+    (成功したか, 文)。同じ名前のファイルがあれば飛ばす（上書きしない）。動画は ZIP に入らない。"""
+    import os
+    import tempfile
+    import zipfile
+    slug = slug_of(board.base_url)
+    uid = _resolve_uuid(fetcher, slug, int(no))
+    if not uid:
+        return False, "このスレがあいもげのどのスレか分かりません"
+    url = f"{API}/archive/{slug}/threads/{uid}/images.zip"
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as e:
+        return False, f"フォルダを作れません: {e}"
+    tmp = None
+    try:
+        r = fetcher.session.get(url, headers=api_headers(slug), params={"apiVersion": API_VER},
+                                timeout=(15, 300), stream=True)
+        if r.status_code != 200:
+            return False, f"ZIP を取れませんでした（{_err_text(r)}）"
+        fd, tmp = tempfile.mkstemp(suffix=".zip")
+        got = 0
+        with os.fdopen(fd, "wb") as f:
+            for chunk in r.iter_content(1 << 16):
+                if chunk:
+                    f.write(chunk)
+                    got += len(chunk)
+                    if progress:
+                        progress(got)
+        ok = skip = 0
+        with zipfile.ZipFile(tmp) as z:
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                # 置き場所は名前だけ使う（ZIP の中のフォルダ・「..」は使わない）
+                name = os.path.basename(info.filename.replace("\\", "/"))
+                if not name or not name.lower().endswith(_IMG_EXTS):
+                    continue
+                dest = os.path.join(folder, name)
+                if os.path.exists(dest):
+                    skip += 1
+                    continue
+                with z.open(info) as src, open(dest, "wb") as out:
+                    while True:
+                        b = src.read(1 << 16)
+                        if not b:
+                            break
+                        out.write(b)
+                ok += 1
+        print(f"[AIMG] 過去ログの画像 ZIP [{slug} No.{no}] {got // 1024}KB → {ok}件保存・{skip}件は既にある")
+        msg = f"{ok}件保存しました" + (f"（同じ名前があった{skip}件は飛ばしました）" if skip else "")
+        return True, msg
+    except zipfile.BadZipFile:
+        return False, "ZIP が壊れていました"
+    except Exception as e:
+        return False, f"保存できませんでした: {type(e).__name__}: {e}"
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def fetch_raw_thread_html(fetcher, board, no: int) -> Optional[str]:

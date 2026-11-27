@@ -3133,6 +3133,9 @@ class FutabaFetcher:
                    thread_url: str = "") -> tuple[bool, str]:
         """削除依頼を board と同じサーバーの /del.php に送信"""
         if _aimg.is_aimg_board(board):
+            if _aimg.is_mix(board) and _aimg.slug_of(thread_url or ""):
+                # あいもげの総合（全板）から: そのスレの本当の板へ送る
+                board = BoardInfo(name="", url=_aimg.board_url(_aimg.slug_of(thread_url)))
             ok, msg, _c = _aimg_post.react(self, board, no, "del")
             return ok, msg
         import urllib.parse as _up

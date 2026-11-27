@@ -1139,6 +1139,70 @@ def _tiff_ifd1_offset(tiff: bytes):
     return en, ifd0, next_pos, ifd1
 
 
+class AimgAnnouncementsDialog(QDialog):
+    """あいもげの告知を読む窓（左に題名の一覧、右に本文）。
+    本文は Markdown の原文で、生の HTML が混じる事がある（運営の注意書き）ので、
+    HTML は読まずに Markdown として出す。リンクはふだんのブラウザで開く。"""
+
+    _LEVEL = {"emergency": ("【緊急】", "#ff5050"), "important": ("【重要】", "#ffb040")}
+
+    def __init__(self, anns: list, parent=None, select_id=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QTextBrowser, QSplitter
+        self.setWindowTitle("あいもげの告知")
+        self.resize(820, 520)
+        self._anns = [a for a in (anns or []) if isinstance(a, dict)]
+        lay = QVBoxLayout(self)
+        sp = QSplitter(Qt.Orientation.Horizontal)
+        self._list = QListWidget()
+        for a in self._anns:
+            mark, color = self._LEVEL.get(a.get("level"), ("", ""))
+            d = str(a.get("publishedAt") or a.get("updatedAt") or "")[:10].replace("-", "/")
+            it = QListWidgetItem(f"{mark}{a.get('title') or ''}\n{d}")
+            if color:
+                it.setForeground(QColor(color))
+            self._list.addItem(it)
+        self._view = QTextBrowser()
+        self._view.setOpenExternalLinks(True)
+        sp.addWidget(self._list)
+        sp.addWidget(self._view)
+        sp.setSizes([300, 520])
+        lay.addWidget(sp)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(self.close)
+        bb.button(QDialogButtonBox.StandardButton.Close).setText("閉じる")
+        lay.addWidget(bb)
+        self._list.currentRowChanged.connect(self._show_row)
+        row = next((i for i, a in enumerate(self._anns) if a.get("id") == select_id), 0)
+        if self._anns:
+            self._list.setCurrentRow(row)
+        else:
+            self._view.setPlainText("告知はありません。")
+
+    def _show_row(self, row: int):
+        if not 0 <= row < len(self._anns):
+            return
+        from PySide6.QtGui import QTextDocument
+        a = self._anns[row]
+        mark, _c = self._LEVEL.get(a.get("level"), ("", ""))
+        sig = a.get("authorSignature") or ""
+        when = str(a.get("publishedAt") or a.get("updatedAt") or "").replace("T", " ")[:16]
+        body = a.get("bodyMarkdown") or ""
+        # 生の HTML は使わない: script/style は中身ごと捨て、ほかのタグは外して中の文字だけ残す
+        body = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", "", body)
+        body = re.sub(r"(?s)<!--.*?-->", "", body)
+        # （<https://…> の自動リンクはタグではないので残す）
+        body = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>", "", body)
+        md = (f"## {mark}{a.get('title') or ''}\n\n" + body
+              + f"\n\n---\n\n{sig}　{when}")
+        try:
+            feats = (QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+                     | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+            self._view.document().setMarkdown(md, feats)
+        except Exception:
+            self._view.setPlainText(md)
+
+
 def run_aimg_authorize(parent, fetcher, ask: bool = True, slug: str = "aimg") -> bool:
     """あいもげの書き込みの許可（ブラウザで「許可」を押してもらう）。許可されたら True。
 

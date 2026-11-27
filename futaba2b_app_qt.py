@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.573"
+APP_VER = "0.9.574"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -9540,7 +9540,35 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 if not _meta.get("closed"):
                     act_cl = menu.addAction("このスレを閉じる…")
                     act_cl.triggered.connect(lambda: self._aimg_owner_action(_tno, "close"))
+            # 過去ログになったスレは、あいもげが画像を ZIP でまとめて配っている
+            if _meta.get("archived"):
+                menu.addSeparator()
+                act_zip = menu.addAction("このスレの画像をまとめて保存（過去ログの ZIP）…")
+                act_zip.triggered.connect(lambda: self._aimg_save_archive_zip(_tno))
         return menu
+
+    def _aimg_save_archive_zip(self, no: int):
+        """過去ログのスレの画像を、あいもげの ZIP でまとめて保存する（保存先を選んでもらう）"""
+        import os
+        from PySide6.QtWidgets import QFileDialog
+        board, fetcher = self._board, self._fetcher
+        if board is None or not no:
+            return
+        _folders = [f for f in (getattr(self._settings, "image_save_folders", None) or []) if f]
+        start = next((f for f in [getattr(self._settings, "last_image_save_dir", "")] + _folders
+                      if f and os.path.isdir(f)), "")
+        folder = QFileDialog.getExistingDirectory(self, "画像の保存先フォルダを選択", start)
+        if not folder:
+            return
+        self._show_toast("過去ログの画像の ZIP を取っています…")
+
+        def _do():
+            try:
+                ok2, msg = _aimg.save_archive_images(fetcher, board, no, folder)
+            except Exception as e:
+                ok2, msg = False, f"{type(e).__name__}: {e}"
+            self._aimg_done.emit("画像をまとめて保存", msg, bool(ok2), False)
+        threading.Thread(target=_do, daemon=True).start()
 
     def _aimg_owner_action(self, no: int, kind: str):
         """スレ主の操作（スレを閉じる・次スレの自動作成を止める）。確かめてから1回だけ送る"""

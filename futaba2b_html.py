@@ -3943,7 +3943,9 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
                     f'該当したスレは、すべて{_why}でした。</div>')
         return _sr_page("".join(body), user_css)
     for th_no, ghits in groups.items():
-        _u = _html.escape(f"{base}res/{th_no}.htm", quote=True)
+        # 結果ごとに板が違う時（あいもげの総合）は、その結果の板へ
+        _hb = next((getattr(x, "board_base", "") for x in ghits if getattr(x, "board_base", "")), "") or base
+        _u = _html.escape(f"{_hb}res/{th_no}.htm", quote=True)
         # スレの見出し。板の検索モードは件名(sub)、キャッシュ検索は
         # <title> から取ったスレ名が subject に入っている。
         _sub = next((h.subject for h in ghits

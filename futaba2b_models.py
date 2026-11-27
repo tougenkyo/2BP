@@ -201,6 +201,9 @@ class SearchHit:
     image_size:    int = 0
     thumb_w:       int = 0
     thumb_h:       int = 0
+    # その結果の板（https://…/b/news/ のような base_url）。空なら検索した板。
+    # あいもげの「総合」の検索・過去ログでは、結果ごとに板が違う
+    board_base:    str = ""
 
     @property
     def thread_no(self) -> int:
