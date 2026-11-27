@@ -544,6 +544,32 @@ class _AimgImageAdapter(HTTPAdapter):
         return super().send(request, **kw)
 
 
+_ACCEPT_ENCODING = None
+
+
+def _accept_encoding() -> str:
+    """送る Accept-Encoding。br（Brotli）は、ほどく部品（brotli / brotlicffi）がある時だけ頼む。
+
+    部品が無いのに br を頼むと、br で返すサーバー（あいもげの API・Cloudflare）の応答を
+    requests がほどけず、圧縮されたままの中身を受け取る。あいもげは板の一覧もカタログも
+    「応答を読めません: Expecting value」になって何も出なかった（2026-11-27、サブ機の
+    Python 3.14 には brotli が入っていなかった）。ふたばは br で返さないので気づかなかった"""
+    global _ACCEPT_ENCODING
+    if _ACCEPT_ENCODING is None:
+        _br = False
+        for _m in ("brotli", "brotlicffi"):
+            try:
+                __import__(_m)
+                _br = True
+                break
+            except Exception:
+                pass
+        _ACCEPT_ENCODING = "gzip, deflate, br" if _br else "gzip, deflate"
+        if not _br:
+            print("[NET] Brotli の部品（brotli）が無いので、br 圧縮は頼みません（gzip で受け取ります）")
+    return _ACCEPT_ENCODING
+
+
 class FutabaFetcher:
     """
     ふたばへのHTTP通信とHTML解析を一手に担う。
@@ -596,7 +622,7 @@ class FutabaFetcher:
             "sec-ch-ua-platform":  SEC_CH_UA_PLATFORM,
             "Accept":              "text/html,application/xhtml+xml,*/*;q=0.8",
             "Accept-Language":     "ja,en;q=0.9,en-GB;q=0.8,en-US;q=0.7",
-            "Accept-Encoding":     "gzip, deflate, br",
+            "Accept-Encoding":     _accept_encoding(),
             "Upgrade-Insecure-Requests": "1",
         })
         self.timeout = 60   # タイムアウト固定60秒
