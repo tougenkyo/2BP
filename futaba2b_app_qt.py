@@ -160,7 +160,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.584"
+APP_VER = "0.9.585"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -6820,6 +6820,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
     _toast_signal     = Signal(str)      # ページ下部に短い知らせを出す（BG→UI）
     _aimg_done        = Signal(str, str, bool, bool)  # あいもげのアンケート・通報の結果（題, 文, 成功, 描き直す）
     _hz_ready        = Signal(object, int)  # (縮めた QImage, 世代) 画像のオンマウス拡大（BG→UI）
+    _aimg_banner_ready = Signal(object)     # あいもげのスレの支援バナーを取り終えた（BG→UI。dict or None）
     status_info       = Signal(object)  # ステータスバー更新用
     _del_result       = Signal(bool, str)  # 削除結果
     thread_loaded         = Signal(int, int)   # (thread_no, new_count) 未読バッジ用
@@ -7085,6 +7086,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._bridge.img_hover_enter.connect(self._on_img_hover_enter)
         self._bridge.img_hover_leave.connect(self._on_img_hover_leave)
         self._hz_ready.connect(self._show_img_hover)
+        self._aimg_banner_ready.connect(self._on_aimg_banner_ready)
         self._bridge.extract_text_requested.connect(self._on_extract_text)
         self._bridge.extract_clear_requested.connect(self._clear_extract_field)
         self._bridge.copy_text_requested.connect(self._on_copy_text)
@@ -7542,6 +7544,75 @@ class ThreadView(_MouseGestureMixin, QWidget):
             'die_time':  thread.die_time or thread.expiry or "",
         })
 
+    # ── あいもげのスレの支援バナー ─────────────────────────────────────────
+    # カタログとは別の設定（aimg_thread_banner_hidden）。スレを開いた時に1枚だけ取り
+    # （取ると表示1回と数えられるので、描き直し・自動更新のたびには取らない）、
+    # スレの一番上に出す。どのモードでも出す: 丸ごとの読み込みは _load_html_via_tempfile で
+    # body の頭に入れ、画像・引用モードの中身の入れ替えは入れ替えの JS に足す。
+
+    def _aimg_banner_wanted(self) -> bool:
+        b = getattr(self, "_board", None)
+        return bool(b is not None and not getattr(self, "_is_log", False)
+                    and _aimg.is_aimg_board(b) and not _aimg.is_mix(b)
+                    and not getattr(self._settings, "aimg_thread_banner_hidden", False))
+
+    def _start_aimg_banner(self, force: bool = False) -> None:
+        """支援バナーを裏で1枚取る（このスレのタブで1回だけ。force で取り直す）"""
+        if not self._aimg_banner_wanted():
+            return
+        st = getattr(self, "_aimg_banner_state", None)
+        if st is not None and not force:
+            return                          # 取っている途中・取った後
+        self._aimg_banner_state = "fetching"
+        slug = _aimg.slug_of(self._board.base_url)
+        fetcher = self._fetcher
+        import weakref as _wr
+        ref = _wr.ref(self)
+
+        def _run():
+            ban = _aimg.fetch_banner_one(fetcher.session, slug)
+            v = ref()
+            if v is not None:
+                try:
+                    v._aimg_banner_ready.emit(ban)
+                except RuntimeError:
+                    pass                    # タブはもう閉じられた
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_aimg_banner_ready(self, ban) -> None:
+        self._aimg_banner_state = "done"
+        self._aimg_banner_html = _aimg.banner_html(ban) if ban else ""
+        self.apply_aimg_banner()
+
+    def _aimg_banner_block(self) -> str:
+        """スレの一番上に入れる支援バナー（出さない時・まだ無い時は空）"""
+        h = getattr(self, "_aimg_banner_html", "")
+        if not h or not self._aimg_banner_wanted():
+            return ""
+        return f'<div id="__aimgban">{h}</div>'
+
+    def _aimg_banner_js(self) -> str:
+        """ページの支援バナーを今の状態に合わせる JS（入れる・出さないなら外す）"""
+        import json as _json
+        return ("(function(h){var o=document.getElementById('__aimgban');if(o)o.remove();"
+                "if(h&&document.body)document.body.insertAdjacentHTML('afterbegin',h);})("
+                + _json.dumps(self._aimg_banner_block(), ensure_ascii=False) + ");\n")
+
+    def _aimg_banner_ensure_js(self) -> str:
+        """支援バナーがページに無ければ入れる JS（入れ替え・読み終わりで使う。あれば触らない）"""
+        import json as _json
+        b = self._aimg_banner_block()
+        if not b:
+            return ""
+        return ("(function(h){if(!document.getElementById('__aimgban')&&document.body)"
+                "document.body.insertAdjacentHTML('afterbegin',h);})("
+                + _json.dumps(b, ensure_ascii=False) + ");\n")
+
+    def apply_aimg_banner(self) -> None:
+        """設定を変えた・バナーが届いた → 今のページに反映する（読み込み中なら読み終わりで入る）"""
+        if getattr(self, "_thread_page_live", False):
+            _safe_run_js(self._view, self._aimg_banner_js())
+
     def load_thread(self, board: BoardInfo, thread_no: int, open_mode: str = ""):
         # 同一スレのフルGETが実行中なら重複起動をスキップする。
         # スクロール更新・既開スレ再オープン・投稿後更新・手動更新などが
@@ -7564,6 +7635,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             open_mode = getattr(self, "_pending_open_mode", "") or ""
         self._board = board; self._thread_no = thread_no
         self._pending_open_mode = open_mode  # ロード完了後に適用するモード
+        self._start_aimg_banner()            # あいもげのスレの支援バナー（開いた時に1枚）
         self._lbl_count.setText("読み込み中…")
         self._fetch_seq += 1
         seq = self._fetch_seq
@@ -8820,6 +8892,13 @@ class ThreadView(_MouseGestureMixin, QWidget):
         if '<head>' in html:
             html = html.replace('<head>', f'<head><base href="{base_href}">', 1)
 
+        # あいもげのスレの支援バナーを一番上に（どのモードの読み込みでも。指紋には入れない）
+        _ban = self._aimg_banner_block()
+        if _ban:
+            _bm = re.search(r"<body[^>]*>", html)
+            if _bm:
+                html = html[:_bm.end()] + _ban + html[_bm.end():]
+
         # 戻り先が決まっている場合は、HTMLの中で先に位置を合わせる。
         # loadFinished 後に scrollTo すると、その前に先頭が1フレーム描かれて
         # 一瞬ちらつく。本文の直後（要素が揃った時点）で実行すれば最初の描画から
@@ -10071,6 +10150,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
             return
         # スレッドページのDOMがロード完了 → モード切替をDOM入替で行える
         self._thread_page_live = True
+        # 読み込む HTML を作った後に支援バナーが届いていたら、ここで入れる
+        _bj = self._aimg_banner_ensure_js()
+        if _bj:
+            _safe_run_js(self._view, _bj)
         self._restore_bands()   # 読み込み直しで消えた赤帯を貼り直す
         # 実際に描かれている地の色をページ背景にも反映する
         # （user.css で色を変えていても、次の読み込み直しで白くならない）
@@ -10923,6 +11006,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             "if(u){document.head.insertBefore(s,u);}else{document.head.appendChild(s);}"
             "})();\n"
             f"document.body.innerHTML = {body_js};\n"
+            + self._aimg_banner_ensure_js() +
             "document.body.dataset.mode='quote';\n"
             # body要素は残るので、モードの目印とぼかしは切替のたびに入れ直す
             "if(window.setPageMode)setPageMode('quote');\n"
@@ -11147,6 +11231,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             # 一括保存の選択UI関数（返信ページ由来のheadには無いため注入・多重ガード付き）
             + _GAL_SEL_JS + "\n"
             "document.body.innerHTML = " + grid_js + ";\n"
+            + self._aimg_banner_ensure_js() +
             "document.body.dataset.mode='image';\n"
             # body要素は残るので、モードの目印とぼかしは切替のたびに入れ直す
             "if(window.setPageMode)setPageMode('image');\n"

@@ -796,6 +796,13 @@ class MainWindow(QMainWindow):
         self._act_aimg_banner_bottom.setToolTip("チェックするとカタログの一番下に、外すと一番上に出します")
         self._act_aimg_banner_bottom.toggled.connect(self._toggle_aimg_banner_bottom)
         sm.addAction(self._act_aimg_banner_bottom)
+        # スレの中の支援バナー（カタログとは別に。既定で出す。チェックで隠す）
+        self._act_aimg_thread_banner = QAction("あいもげのスレの支援バナーを隠す", self, checkable=True)
+        self._act_aimg_thread_banner.setChecked(
+            bool(getattr(self._settings, "aimg_thread_banner_hidden", False)))
+        self._act_aimg_thread_banner.setToolTip("スレの一番上に出す支援バナーです（カタログのバナーとは別に切り替えます）")
+        self._act_aimg_thread_banner.toggled.connect(self._toggle_aimg_thread_banner)
+        sm.addAction(self._act_aimg_thread_banner)
         sm.aboutToShow.connect(self._update_aimg_menu)
 
         hm = mb.addMenu("ヘルプ(&H)")
@@ -1303,6 +1310,20 @@ class MainWindow(QMainWindow):
                     cv._re_render()
                 except RuntimeError:
                     pass
+
+    def _toggle_aimg_thread_banner(self, hidden: bool):
+        """あいもげのスレの中の支援バナーを隠す／出す（カタログとは別）。開いているスレに反映する
+        （出す時、まだ取っていないスレは裏で1枚取ってから入れる）"""
+        self._settings.aimg_thread_banner_hidden = bool(hidden)
+        self._settings.save()
+        for v in self._all_thread_views():
+            try:
+                if hidden or getattr(v, "_aimg_banner_html", ""):
+                    v.apply_aimg_banner()
+                else:
+                    v._start_aimg_banner(force=getattr(v, "_aimg_banner_state", None) == "done")
+            except RuntimeError:
+                pass
 
     def _toggle_aimg_banner(self, hidden: bool):
         """あいもげの支援バナーを隠す／出す。開いているあいもげのカタログを描き直す

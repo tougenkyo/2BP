@@ -1017,18 +1017,24 @@ def parse_banner(d, category: str) -> Optional[dict]:
     return out[0] if out else None
 
 
-def fetch_banner(session, slug: str) -> None:
-    """その板の支援バナーを1枚取って控える（無ければ None を控える）。カタログを取った時に呼ぶ"""
+def fetch_banner_one(session, slug: str) -> Optional[dict]:
+    """その板の支援バナーを1枚取る（控えには入れない。無ければ None）。
+    スレの中に出す分（スレを開いた時に1枚）もこれで取る"""
     cat = banner_category(slug)
-    ban = None
     try:
         r = session.get(f"{ADS}/ads/serve", params={"slot": "default", "category": cat, "n": "1"},
                         headers={"Accept": "application/json", "Referer": None, "Origin": None,
                                  "Upgrade-Insecure-Requests": None}, timeout=10)
         if r.status_code == 200:
-            ban = parse_banner(r.json(), cat)
+            return parse_banner(r.json(), cat)
     except Exception as e:
         print(f"[AIMG] 支援バナーを取れません: {e}")
+    return None
+
+
+def fetch_banner(session, slug: str) -> None:
+    """その板の支援バナーを1枚取って控える（無ければ None を控える）。カタログを取った時に呼ぶ"""
+    ban = fetch_banner_one(session, slug)
     with _banner_lock:
         _banners[slug] = (time.time(), ban)
 

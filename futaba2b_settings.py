@@ -855,6 +855,7 @@ class AppSettings:
         self.img_bulk_close_on_save: bool = True  # 画像モード一括保存: 保存したら選択モードを閉じる
         self.aimg_banner_hidden: bool = False     # あいもげの支援バナーを隠す（既定は出す）
         self.aimg_banner_bottom: bool = False     # あいもげの支援バナーをカタログの下に出す（既定は上）
+        self.aimg_thread_banner_hidden: bool = False  # あいもげのスレの中の支援バナーを隠す（既定は出す。カタログとは別）
         self.extract_popup: bool = True  # 抽出: ON=右上パネルにポップアップ表示 / OFF=スレ内を絞り込み
         self.show_post_heatmap: bool = False  # レス内右下に書き込み時間分布ヒートマップを表示
         self.sort_by_sodane: bool = False  # 返信/画像モードをそうだね数の多い順に並べる
@@ -1419,6 +1420,7 @@ class AppSettings:
             self.img_bulk_close_on_save = raw.get("img_bulk_close_on_save", True)
             self.aimg_banner_hidden = bool(raw.get("aimg_banner_hidden", False))
             self.aimg_banner_bottom = bool(raw.get("aimg_banner_bottom", False))
+            self.aimg_thread_banner_hidden = bool(raw.get("aimg_thread_banner_hidden", False))
             # 旧キー extract_in_thread(v0.9.212のみ) からの引き継ぎ: in_thread=True → popup=False
             self.extract_popup = raw.get(
                 "extract_popup", not raw.get("extract_in_thread", False))
@@ -1669,6 +1671,7 @@ class AppSettings:
                         "img_bulk_close_on_save": self.img_bulk_close_on_save,
                         "aimg_banner_hidden": self.aimg_banner_hidden,
                         "aimg_banner_bottom": self.aimg_banner_bottom,
+                        "aimg_thread_banner_hidden": self.aimg_thread_banner_hidden,
                         "extract_popup":        self.extract_popup,
                         "show_post_heatmap":    self.show_post_heatmap,
                         "sort_by_sodane":       self.sort_by_sodane,
