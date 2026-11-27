@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.572"
+APP_VER = "0.9.573"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -9519,15 +9519,56 @@ class ThreadView(_MouseGestureMixin, QWidget):
             act_ng = menu.addAction(f"No.{res_no} をNGにする…")
             act_ng.triggered.connect(lambda: self._on_ng(res_no))
         # あいもげにだけある物（アンケートへの回答・運営への通報）
-        if (res_no > 0 and not self._is_log and self._board is not None
+        if (not self._is_log and self._board is not None
                 and _aimg.is_aimg_board(self._board)):
-            menu.addSeparator()
-            if _aimg.poll_of(_aimg.slug_of(self._board.base_url), res_no):
-                act_vote = menu.addAction(f"No.{res_no} のアンケートに答える…")
-                act_vote.triggered.connect(lambda: self._aimg_vote(res_no))
-            act_rep = menu.addAction(f"No.{res_no} をあいもげに通報する…")
-            act_rep.triggered.connect(lambda: self._aimg_report(res_no))
+            _slug = _aimg.slug_of(self._board.base_url)
+            if res_no > 0:
+                menu.addSeparator()
+                if _aimg.poll_of(_slug, res_no):
+                    act_vote = menu.addAction(f"No.{res_no} のアンケートに答える…")
+                    act_vote.triggered.connect(lambda: self._aimg_vote(res_no))
+                act_rep = menu.addAction(f"No.{res_no} をあいもげに通報する…")
+                act_rep.triggered.connect(lambda: self._aimg_report(res_no))
+            # スレ主の操作（このスレを立てた本人の時だけ出す）
+            _tno = int(getattr(self._thread, "no", 0) or 0) if self._thread else 0
+            _meta = _aimg.thread_meta(_slug, _tno) if _tno else {}
+            if _meta.get("owner"):
+                menu.addSeparator()
+                if _aimg.relay_running(_meta):
+                    act_rs = menu.addAction("次スレの自動作成を止める…")
+                    act_rs.triggered.connect(lambda: self._aimg_owner_action(_tno, "relay"))
+                if not _meta.get("closed"):
+                    act_cl = menu.addAction("このスレを閉じる…")
+                    act_cl.triggered.connect(lambda: self._aimg_owner_action(_tno, "close"))
         return menu
+
+    def _aimg_owner_action(self, no: int, kind: str):
+        """スレ主の操作（スレを閉じる・次スレの自動作成を止める）。確かめてから1回だけ送る"""
+        from PySide6.QtWidgets import QMessageBox
+        import futaba2b_aimg_post as _ap
+        board, fetcher = self._board, self._fetcher
+        if board is None or not no:
+            return
+        if kind == "close":
+            title, q = "スレを閉じる", (f"No.{no} のスレを閉じますか？\n"
+                                       "閉じると、誰もレスできなくなります（元には戻せません）。")
+            fn = _ap.close_thread
+        else:
+            title, q = "次スレの自動作成を止める", (f"No.{no} のスレの、次スレの自動作成を止めますか？\n"
+                                                   "止めると、この続きのスレは自動では立ちません。")
+            fn = _ap.stop_relay
+        if QMessageBox.question(self, title, q,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+
+        def _do():
+            try:
+                ok2, msg = fn(fetcher, board, no)
+            except Exception as e:
+                ok2, msg = False, f"{type(e).__name__}: {e}"
+            self._aimg_done.emit(title, msg, bool(ok2), bool(ok2))
+        threading.Thread(target=_do, daemon=True).start()
 
     # ── あいもげ: アンケートへの回答・通報 ───────────────────────────────
     def _aimg_vote(self, no: int):
@@ -13810,10 +13851,13 @@ class CatalogView(_MouseGestureMixin, QWidget):
         if kw:
             try:
                 pat = re.compile(kw, re.IGNORECASE)
-                matched   = [e for e in entries
-                             if pat.search(e.title or "") or pat.search(str(e.no))]
-                unmatched = [e for e in entries
-                             if not (pat.search(e.title or "") or pat.search(str(e.no)))]
+
+                def _hit(e):
+                    # あいもげのスレはタグ（［ゲーム］等）でも当たる
+                    return bool(pat.search(e.title or "") or pat.search(str(e.no))
+                                or any(pat.search(t) for t in (getattr(e, "tags", None) or [])))
+                matched   = [e for e in entries if _hit(e)]
+                unmatched = [e for e in entries if not _hit(e)]
                 search_sections = (matched, unmatched)
             except re.error:
                 pass  # 正規表現エラー時は全表示

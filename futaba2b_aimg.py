@@ -526,6 +526,30 @@ def res_table_html(post: dict, slug: str, show_id: bool,
 _ROW_RE = re.compile(r'<table border="0" class="aimg-res" data-seq="(\d+)"[^\n]*</table>')
 
 
+def tag_names(d: dict) -> list:
+    """スレのタグ（［ゲーム］［R18］など）の名前"""
+    return [str(g.get("name")) for g in (d or {}).get("tags") or []
+            if isinstance(g, dict) and isinstance(g.get("name"), str) and g.get("name")]
+
+
+def _ai_lines_html(data: dict) -> str:
+    """スレのタグ・AIのタイトル・AIの要約を、スレ本文の下に薄い色で出す HTML（無ければ空）"""
+    lines = []
+    tags = tag_names(data)
+    if tags:
+        lines.append("【タグ】" + " ".join(tags))
+    for key, label in (("aiTitle", "AIのタイトル"), ("aiSummary", "AIの要約")):
+        v = data.get(key)
+        t = (v.get("text") if isinstance(v, dict) else "") or ""
+        t = t.strip()
+        if t:
+            lines.append(f"【{label}】" + t)
+    if not lines:
+        return ""
+    body = "<br>".join(_html.escape(l).replace("\n", "<br>") for l in lines)
+    return f'<font color="#8a8fb0">{body}</font>'
+
+
 def build_thread_html(data: dict, board, no: int, now: float,
                       old_html: str = "") -> str:
     """GET /thread の JSON → ふたばのスレの htm と同じ形の文字。
@@ -557,7 +581,11 @@ def build_thread_html(data: dict, board, no: int, now: float,
                f'data-pid="{op.get("id", "")}">')
     out.append(_media_html(op, slug, _OP_THUMB_MAX))
     out.append(_info_html(op, no, show_id))
-    out.append(body_to_blockquote(op.get("body", ""), _extra_lines(op)))
+    _bq = body_to_blockquote(op.get("body", ""), _extra_lines(op))
+    _ai = _ai_lines_html(data)
+    if _ai:
+        _bq = _bq[:-len("</blockquote>")] + "<br>" + _ai + "</blockquote>"
+    out.append(_bq)
     if exp and not data.get("isPermanent"):
         out.append(f'<span class="cntd" id="contdisp">{_html.escape(_expiry_text(exp, now))}</span>')
     if data.get("closedAt"):
@@ -664,13 +692,16 @@ def set_poll_state(slug: str, no: int, state: dict) -> None:
             v["state"] = state
 
 
+_bad_tokens: set = set()      # 読む時に断られた資格（期限切れ等）。付け続けると毎回2回読むことになる
+
+
 def viewer_headers(fetcher, slug: str) -> dict:
     """本人向けの表示（アンケートの自分の回答など）に使う、許可の資格と削除キー"""
     h = {}
     try:
         import futaba2b_aimg_post as _ap
         _cs, tok = _ap.credential_for(slug)
-        if tok:
+        if tok and tok not in _bad_tokens:
             h["x-aimg-token"] = tok
     except Exception:
         pass
@@ -680,10 +711,145 @@ def viewer_headers(fetcher, slug: str) -> dict:
     return h
 
 
+# ── スレの状態（スレ主か・閉じたか・次スレの自動作成）──────────────────────
+# 返信の窓の「スレ主として書く」、右クリックの「スレを閉じる」等で使う。
+# canShowThreadOwner は本人向け（資格・削除キーを付けて読んだ時だけ正しい）
+_meta_lock = threading.Lock()
+_meta: dict = {}              # (slug, スレNo) → {"owner", "closed", "relay", "tid"}
+
+
+def _remember_meta(slug: str, no: int, d: dict, tid: str = "") -> None:
+    if not no or not isinstance(d, dict):
+        return
+    with _meta_lock:
+        m = dict(_meta.get((slug, int(no))) or {})
+        if "canShowThreadOwner" in d:
+            m["owner"] = bool(d.get("canShowThreadOwner"))
+        if "closedAt" in d:
+            m["closed"] = bool(d.get("closedAt"))
+        if "threadRelay" in d:
+            m["relay"] = d.get("threadRelay") if isinstance(d.get("threadRelay"), dict) else None
+        if tid or d.get("id"):
+            m["tid"] = tid or d.get("id")
+        _meta[(slug, int(no))] = m
+        if len(_meta) > 3000:
+            for k in list(_meta.keys())[:len(_meta) - 3000]:
+                del _meta[k]
+
+
+def thread_meta(slug: str, no: int) -> dict:
+    """スレの状態（知らなければ空）。owner=スレ主として書ける / closed / relay=threadRelay"""
+    with _meta_lock:
+        return dict(_meta.get((slug, int(no or 0))) or {})
+
+
+def relay_running(meta: dict) -> bool:
+    """次スレの自動作成が、まだ止められる状態か"""
+    rl = (meta or {}).get("relay") or {}
+    return bool(rl.get("enabled")) and rl.get("state") in ("WAITING", "PENDING")
+
+
+# ── スレの保持期間の上限・R-18 スレを立てられるか（GET /thread-limits）────────
+_LIMITS_TTL = 60              # 時間帯で変わるので1分ごとに引き直す
+_limits: dict = {}            # slug → (時刻, dict)
+
+
+def thread_limits(fetcher, slug: str, fresh: bool = False) -> Optional[dict]:
+    """{durationHours, minimumMinutes, inputMode, allowR18ThreadCreation, …}。取れなければ None"""
+    with _info_lock:
+        c = _limits.get(slug)
+    if c and not fresh and time.time() - c[0] < _LIMITS_TTL:
+        return dict(c[1])
+    try:
+        d, _r, err = _get_json(fetcher.session, f"/thread-limits/{slug}", slug, 15)
+    except Exception as e:
+        d, err = None, str(e)
+    if not isinstance(d, dict):
+        print(f"[AIMG] 保持期間の上限を取れません [{slug}]: {err}")
+        return dict(c[1]) if c and not fresh else None
+    with _info_lock:
+        _limits[slug] = (time.time(), d)
+    return dict(d)
+
+
+# 検閲の設定（サイトのスレ立てと同じ既定。何も送らないと、あいもげは全部「禁止」で立てる）
+MODERATION_LEVELS = (("off", "無効"), ("lenient", "弱"), ("standard", "標準"), ("strict", "強"))
+
+
+def default_moderation() -> dict:
+    return {"text": {"sexual": "on", "exclusion": "standard", "abuse": "lenient"},
+            "image": {"nsfw": "on"}}
+
+
+def _get_viewer(fetcher, path: str, slug: str, timeout: float, params=None):
+    """本人向けに読む GET（スレ・差分・束）。自分の保留中の書き込みも返ってくる。
+
+    あいもげは、確認待ちなどで保留になった書き込みを、書いた本人（同じ資格か、
+    同じ削除キーの持ち主）にだけ見せる。以前は何も付けずに読んでいたので、
+    ブラウザでは見える自分のレスが 2BP では出なかった。
+    資格が古くて断られた（401/422）時は、付けずに読み直す（GET なので送り直してよい）。"""
+    h = viewer_headers(fetcher, slug)
+    data, r, err = _get_json(fetcher.session, path, slug, timeout, params=params, headers=h)
+    if data is None and h and r is not None and r.status_code in (401, 422):
+        print(f"[AIMG] 本人向けの読み込みを断られた（{r.status_code}）→ 付けずに読み直す {path}")
+        if h.get("x-aimg-token"):
+            # この資格は以後の読み込みに付けない（書き込みで許可し直せば新しい資格になる）
+            _bad_tokens.add(h["x-aimg-token"])
+            h2 = {k: v for k, v in h.items() if k != "x-aimg-token"}
+        else:
+            h2 = {}
+        data, r, err = _get_json(fetcher.session, path, slug, timeout, params=params, headers=h2 or None)
+        if data is None and h2 and r is not None and r.status_code in (401, 422):
+            data, r, err = _get_json(fetcher.session, path, slug, timeout, params=params)
+    return data, r, err
+
+
+# ── 本人への知らせ（検閲で書き込みが消された）─────────────────────────────
+notice_hook = None            # MainWindow が入れる: 文字を受け取って画面に出す（どのスレッドからでも呼ばれる）
+_notice_lock = threading.Lock()
+_notices_seen: Optional[set] = None
+
+
+def _notices_file() -> Path:
+    return Path(IDS_FILE).with_name("aimg_notices.json")
+
+
+def _check_notices(slug: str, st: dict) -> None:
+    """差分（state）にある「検閲で消した」知らせのうち、まだ見せていない物を知らせる"""
+    global _notices_seen
+    ids = [str(n.get("id")) for n in (st or {}).get("censorshipNotices") or []
+           if isinstance(n, dict) and n.get("id")]
+    if not ids:
+        return
+    with _notice_lock:
+        if _notices_seen is None:
+            try:
+                _notices_seen = set(json.loads(_notices_file().read_text(encoding="utf-8")))
+            except Exception:
+                _notices_seen = set()
+        new = [i for i in ids if i not in _notices_seen]
+        if not new:
+            return
+        _notices_seen.update(new)
+        try:
+            _notices_file().parent.mkdir(parents=True, exist_ok=True)
+            _notices_file().write_text(json.dumps(sorted(_notices_seen)[-500:]), encoding="utf-8")
+        except Exception as e:
+            print(f"[AIMG] 知らせの控えを書けません: {e}")
+    text = (f"あいもげ（{slug}）で、あなたの書き込み{len(new)}件が、詳しい確認の結果削除されました。\n"
+            "（どの書き込みかは、あいもげは知らせてくれません）")
+    print(f"[AIMG] 検閲の知らせ {len(new)}件 [{slug}]")
+    hook = notice_hook
+    if hook:
+        try:
+            hook(text)
+        except Exception as e:
+            print(f"[AIMG] 知らせを出せません: {e}")
+
+
 def poll_states(fetcher, slug: str, uid: str) -> dict:
     """スレのアンケートの今の状態（票数・自分の回答）。{seq: 状態}"""
-    st, _r, err = _get_json(fetcher.session, f"/threads/{uid}/state", slug, fetcher.timeout,
-                            headers=viewer_headers(fetcher, slug))
+    st, _r, err = _get_viewer(fetcher, f"/threads/{uid}/state", slug, fetcher.timeout)
     out = {}
     for s in (st or {}).get("postStates") or []:
         if isinstance(s, dict) and isinstance(s.get("poll"), dict):
@@ -764,12 +930,16 @@ def fetch_catalog(fetcher, board, sort: int = 0):
             left = exp.timestamp() - now
             life = (exp - _c).total_seconds() if _c is not None else 0
             is_red = left < 3600 or (life > 0 and left < life * 0.1)
+        tags = tag_names(t)
         entries.append(CatalogEntry(
             no=no, thumb_url=thumb, res_count=int(t.get("replyCount") or 0),
             thread_url=thread_url(slug, no), title=first[:50],
             email="sage" if t.get("isSage") else "",
             op_id=(op.get("displayId") or "") if t.get("forceDisplayId") else "",
-            is_red=is_red, op_comment=text, board=board))
+            is_red=is_red,
+            # ホバーの本文の頭にタグを出す（セルの文字・NG は今まで通り title）
+            op_comment=("".join(f"［{x}］" for x in tags) + "\n" if tags else "") + text,
+            board=board, tags=tags))
     if sort == 4:       # 少順（API は多い順だけなので逆にする）
         entries.reverse()
     remember_ids(slug, pairs)
@@ -887,13 +1057,14 @@ def fetch_thread(fetcher, board, no: int):
         # カタログにも無い＝もう板に無い。手元にあればそれを出す
         return _from_cache("404 Not Found")
     try:
-        data, r, err = _get_json(fetcher.session, f"/thread/{uid}", slug, fetcher.timeout)
+        data, r, err = _get_viewer(fetcher, f"/thread/{uid}", slug, fetcher.timeout)
     except Exception as e:
         print(f"[AIMG] fetch_thread  接続エラー: {e}")
         return _from_cache(f"接続エラー (キャッシュ表示): {e}")
     if data is None:
         return _from_cache(err)
     now = _server_now(r)
+    _remember_meta(slug, no, data, uid)
     posts = [p for p in (data.get("posts") or []) if isinstance(p, dict)]
     if any(isinstance(p.get("poll"), dict) for p in posts):
         # アンケートの票数・自分の回答は、スレの中身とは別（本人向けの状態）に取る。
@@ -1006,7 +1177,7 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
         return result
 
     try:
-        st, r, err = _get_json(fetcher.session, f"/threads/{uid}/state", slug, to)
+        st, r, err = _get_viewer(fetcher, f"/threads/{uid}/state", slug, to)
     except Exception as e:
         result["error"] = str(e)
         return result
@@ -1014,8 +1185,10 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
         result["error"] = err
         return result
     now = _server_now(r)
+    _check_notices(slug, st)
+    _remember_meta(slug, no, st, uid)
     _fill_life(result, st, now)
-    states = [s for s in (st.get("postStates") or []) if isinstance(s, dict)]
+    states =[s for s in (st.get("postStates") or []) if isinstance(s, dict)]
     max_seq = max((int(s.get("seq") or 0) for s in states), default=0)
     last_seq = max(seq_no) if seq_no else -1
     show_id = bool(st.get("forceDisplayId"))
@@ -1023,7 +1196,7 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
     if not seq_no:
         # どのレスがどの No か分からない（再起動の直後など）→ 全部取る
         try:
-            d, r2, err2 = _get_json(fetcher.session, f"/thread/{uid}", slug, to)
+            d, r2, err2 = _get_viewer(fetcher, f"/thread/{uid}", slug, to)
         except Exception as e:
             result["error"] = str(e)
             return result
@@ -1044,7 +1217,7 @@ def fetch_thread_diff(fetcher, board, no: int, start_no: int, timeout=None) -> d
             first_seq = None
         for n in (range(first_seq // 100, max_seq // 100 + 1) if first_seq is not None else ()):
             try:
-                ch, _r3, err3 = _get_json(fetcher.session, f"/threads/{uid}/chunks/{n}", slug, to)
+                ch, _r3, err3 = _get_viewer(fetcher, f"/threads/{uid}/chunks/{n}", slug, to)
             except Exception as e:
                 result["error"] = str(e)
                 return result
@@ -1397,7 +1570,7 @@ def resolve_web_thread(fetcher, url: str) -> str:
     if not uid:
         return ""
     try:
-        data, _r, err = _get_json(fetcher.session, f"/thread/{uid}", slug, fetcher.timeout)
+        data, _r, err = _get_viewer(fetcher, f"/thread/{uid}", slug, fetcher.timeout)
     except Exception as e:
         print(f"[AIMG] スレを開けません {url}: {e}")
         return ""

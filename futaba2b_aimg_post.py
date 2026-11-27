@@ -26,6 +26,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -569,8 +570,54 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
             if long_:
                 return False, f"スレNGの1つが長すぎます（500字まで）: {long_[:30]}…", 0
             topts["threadNgWords"] = ngs
-    key = json.dumps([slug, int(resto or 0), body, sage, dkey,
-                      bool(not resto and "id表示" in (email or "")), topts,
+    else:
+        # 返信の選択（スレ主として書く・age）
+        _o = (info or {}).get("aimg_reply_opts") or {}
+        if _o.get("showThreadOwner"):
+            topts["showThreadOwner"] = True
+        if _o.get("age") and not sage:      # sage と一緒なら sage を優先（あいもげも同じ）
+            topts["age"] = True
+    if not resto:
+        # 保持期間（"時間:分"。空はあいもげの今の上限）・検閲の設定
+        _o = (info or {}).get("aimg_thread_opts") or {}
+        dur = str(_o.get("duration") or "").strip()
+        if dur:
+            m = re.fullmatch(r"(\d{1,4})[:：](\d{1,2})", dur)
+            if not m or int(m.group(2)) >= 60:
+                return False, f"保持期間の書き方が違います（時間:分）: {dur}", 0
+            lim = G.thread_limits(fetcher, slug) or {}
+            mins = int(m.group(1)) * 60 + int(m.group(2))
+            try:
+                lo = int(lim.get("minimumMinutes") or 0)
+                hi = round(float(lim.get("durationHours") or 0) * 60)
+            except (TypeError, ValueError):
+                lo = hi = 0
+            if lo and mins < lo:
+                return False, f"保持期間は{lo}分以上にしてください", 0
+            if hi and mins > hi:
+                return False, f"保持期間は今は{hi // 60}:{hi % 60:02d}までです", 0
+            topts["duration"] = f"{int(m.group(1))}:{int(m.group(2)):02d}"
+        mod = _o.get("moderation")
+        if isinstance(mod, dict):
+            ok_, why, mod = _check_moderation(fetcher, slug, mod)
+            if not ok_:
+                return False, why, 0
+            topts["moderation"] = mod
+    # アンケート（スレ立てでも返信でも付けられる）
+    _pl = (info or {}).get("aimg_poll")
+    if _pl:
+        ok_, why, pl = check_poll(_pl)
+        if not ok_:
+            return False, why, 0
+        topts["poll"] = pl
+    # ACT欄（メール欄）の語。サイトと同じく空白・カンマで区切って見る
+    act = [t.lower() for t in re.split(r"[\s,]+", (email or "").strip()) if t]
+    if "noscore" in act:
+        topts["score"] = False
+    elif "score" in act:
+        topts["score"] = True       # クイズに答えた人の返信に成績の行を付ける
+    show_id = bool(not resto and ("id表示" in (email or "") or "id" in act))
+    key = json.dumps([slug, int(resto or 0), body, sage, dkey, show_id, topts,
                       [hashlib.sha256(f[0]).hexdigest() for f in files]], ensure_ascii=False)
     rid = _request_id_for(key)
     tid = ""
@@ -599,11 +646,11 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
             req["attachmentSources"] = [f[3] for f in files]
         if sage:
             req["sage"] = True
-        if not resto and "id表示" in (email or ""):
-            # あいもげも、スレ立ての時にメール欄（ACT欄）へ「id表示」でID表示のスレになる
+        if show_id:
+            # あいもげも、スレ立ての時にメール欄（ACT欄）へ「id表示」（か「id」）でID表示のスレになる
             req["showId"] = True
         req.update(topts)
-        path =f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
+        path = f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
         print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  sage={sage}"
               + (f"  選択={ {k: (len(v) if isinstance(v, list) else v) for k, v in topts.items()} }"
                  if topts else ""))
@@ -749,6 +796,102 @@ def vote(fetcher, board, no: int, option_id: str) -> tuple:
     if r.status_code == 404:
         return False, msg or "このアンケートは見つからないか、見られません", None
     return False, _account_error(r, "アンケート", slug, cred_slug), None
+
+
+def check_poll(p: dict) -> tuple:
+    """アンケートを確かめて (よいか, 訳, 送る形)。選択肢2〜5個（80字まで・同じ物は不可）、期間10〜1440分。
+    選択肢の最後に「!正解」を付けるとクイズになる（あいもげの決まり。そのまま送る）"""
+    import unicodedata
+    try:
+        mins = int((p or {}).get("durationMinutes"))
+    except (TypeError, ValueError):
+        return False, "アンケートの期間は10〜1440分の数で入れてください", None
+    if not 10 <= mins <= 1440:
+        return False, "アンケートの期間は10〜1440分にしてください", None
+    opts = [unicodedata.normalize("NFC", str(x)).strip() for x in (p or {}).get("options") or []]
+    opts = [x for x in opts if x]
+    if not 2 <= len(opts) <= 5:
+        return False, f"アンケートの選択肢は2〜5個にしてください（今は{len(opts)}個）", None
+    for x in opts:
+        if len(x) > 80:
+            return False, f"アンケートの選択肢は80字までです: {x[:20]}…", None
+    if len(set(opts)) != len(opts):
+        return False, "アンケートに同じ選択肢があります", None
+    return True, "", {"durationMinutes": mins, "options": opts}
+
+
+def _check_moderation(fetcher, slug: str, mod: dict) -> tuple:
+    """検閲の設定を確かめて (よいか, 訳, 送る形)。R-18 は板が許している時だけ
+    （サイトと同じく、R-18 画像を許す時は送る直前に引き直して確かめる）"""
+    lv = [k for k, _ in G.MODERATION_LEVELS]
+    t = (mod or {}).get("text") or {}
+    out = {"text": {"sexual": "off" if t.get("sexual") == "off" else "on",
+                    "exclusion": t.get("exclusion") if t.get("exclusion") in lv else "standard",
+                    "abuse": t.get("abuse") if t.get("abuse") in lv else "lenient"},
+           "image": {"nsfw": "off" if ((mod or {}).get("image") or {}).get("nsfw") == "off" else "on"}}
+    if out["image"]["nsfw"] == "off" or out["text"]["sexual"] == "off":
+        lim = G.thread_limits(fetcher, slug, fresh=out["image"]["nsfw"] == "off") or {}
+        if not lim.get("allowR18ThreadCreation"):
+            if out["image"]["nsfw"] == "off":
+                return False, "この板では、今は R-18 画像を許すスレを立てられません", None
+            out["text"]["sexual"] = "on"        # 性的な文も、許されていない板では禁止のまま
+    return True, "", out
+
+
+def _owner_action(fetcher, board, no: int, path_tail: str, what: str) -> tuple:
+    """スレ主の操作（スレを閉じる・次スレの自動作成を止める）。(成功したか, 文, 応答の JSON)
+    スレを立てた時の削除キー（設定の削除キー）で本人と見分けてもらう。1回だけ送る。"""
+    slug = G.slug_of(board.base_url)
+    cred_slug, tok = credential_for(slug)
+    if not tok:
+        return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）", None
+    tid = G._resolve_uuid(fetcher, slug, int(no))
+    if not tid:
+        return False, "このスレはもう板にありません（落ちたか、見つかりません）", None
+    dkey = _delete_key_of(fetcher)
+    if not dkey:
+        return False, "削除キーが空です（スレを立てた時の削除キーが要ります）", None
+    try:
+        r = _post_json(fetcher.session, f"/threads/{tid}/{path_tail}", {"deleteKey": dkey},
+                       slug=slug, token=tok)
+    except Exception as e:
+        return False, f"送れませんでした（{what}かは分かりません）: {e}", None
+    if r.status_code == 200:
+        print(f"[AIMG] {what} 成功  No.{no}")
+        try:
+            return True, f"{what}ました", r.json() or {}
+        except Exception:
+            return True, f"{what}ました", {}
+    code, msg = _err(r)
+    print(f"[AIMG] {what} 失敗 {r.status_code} {code} {msg[:80]}")
+    t = _token_rejected(r, code, slug, cred_slug)
+    if t:
+        return False, t, None
+    if r.status_code == 403:
+        return False, ((msg or "削除キーが違います")
+                       + "\n（スレを立てた時の削除キーでしかできません。"
+                         "2BP からのスレ立ては設定の削除キーを使っています）"), None
+    if r.status_code == 404:
+        return False, msg or "スレ（または次スレの自動作成）が見つかりません", None
+    if r.status_code == 429:
+        return False, msg or "操作の回数の制限に当たりました。少し待ってください", None
+    return False, msg or f"{r.status_code} {code}", None
+
+
+def close_thread(fetcher, board, no: int) -> tuple:
+    """自分が立てたスレを閉じる（以後レスできなくなる）。(成功したか, 文)"""
+    ok, msg, d = _owner_action(fetcher, board, no, "close", "スレを閉じ")
+    if ok:
+        G._remember_meta(G.slug_of(board.base_url), int(no), {"closedAt": (d or {}).get("closedAt") or "1"})
+    return ok, msg
+
+
+def stop_relay(fetcher, board, no: int) -> tuple:
+    """自分が立てたスレの、次スレの自動作成を止める。(成功したか, 文)"""
+    ok, msg, d = _owner_action(fetcher, board, no, "relay/stop", "次スレの自動作成を止め")
+    if ok and isinstance((d or {}).get("threadRelay"), dict):
+        G._remember_meta(G.slug_of(board.base_url), int(no), {"threadRelay": d["threadRelay"]})
+    return ok, msg
 
 
 # 通報の訳（あいもげの reason）

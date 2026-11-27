@@ -1414,6 +1414,7 @@ class PostDialog(QDialog):
     pin_after_post    = Signal(int)     # 投稿成功後にピン留め要求（スレ番号）
     scroll_after_post = Signal()        # 投稿成功後に最下部スクロール要求
     activate_tab      = Signal(int)     # タイトルバークリック → 対応タブをアクティブ化
+    _aimg_limits_ready = Signal(object) # あいもげの保持期間の上限が届いた（BG→UI）
 
     def _is_aimg_board(self) -> bool:
         try:
@@ -1439,6 +1440,50 @@ class PostDialog(QDialog):
                     b.setVisible(False)
             if form is not None:
                 form.addRow("あいもげ", self._build_aimg_thread_opts())
+                form.addRow("検閲", self._build_aimg_moderation())
+                form.addRow("", self._build_aimg_thread_extra())
+                self._start_aimg_limits()
+        elif form is not None:
+            form.addRow("あいもげ", self._build_aimg_reply_opts())
+
+    def _aimg_mini_button(self, text: str, tip: str, slot) -> QPushButton:
+        b = QPushButton(text)
+        b.setAutoDefault(False)
+        b.setDefault(False)
+        b.setToolTip(tip)
+        b.clicked.connect(slot)
+        return b
+
+    def _build_aimg_reply_opts(self) -> QWidget:
+        """あいもげの返信だけにある選択（スレ主として書く・age・アンケート）"""
+        import futaba2b_aimg as _ag
+        w = QWidget()
+        h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(8)
+        self._aimg_chk_owner = QCheckBox("スレ主として書く")
+        _meta = _ag.thread_meta(_ag.slug_of(self._board.base_url), self._resto)
+        if _meta.get("owner"):
+            self._aimg_chk_owner.setToolTip("レスに [スレ主] が付きます（このスレを立てた本人だけ）")
+        else:
+            self._aimg_chk_owner.setEnabled(False)
+            self._aimg_chk_owner.setToolTip(
+                "このスレを立てた本人（同じ削除キー・許可）だけが使えます。\n"
+                "スレを読み直すと、使えるかどうかを確かめ直します")
+        self._aimg_chk_age = QCheckBox("age")
+        self._aimg_chk_age.setToolTip(
+            "板の「上げる回数の制限」を受けずにスレを上げます。\n"
+            "メール欄が sage の時は sage が優先されます")
+        h.addWidget(self._aimg_chk_owner)
+        h.addWidget(self._aimg_chk_age)
+        h.addWidget(self._build_aimg_poll_button())
+        h.addStretch()
+        return w
+
+    def _aimg_reply_opts(self) -> dict:
+        """返信の時に送る選択（あいもげの板の返信でなければ空）"""
+        if not self._resto or not self._is_aimg_board() or not hasattr(self, "_aimg_chk_owner"):
+            return {}
+        return {"showThreadOwner": self._aimg_chk_owner.isEnabled() and self._aimg_chk_owner.isChecked(),
+                "age": self._aimg_chk_age.isChecked()}
 
     def _build_aimg_thread_opts(self) -> QWidget:
         """あいもげのスレ立てだけにある選択（レスへの画像・次スレの自動作成・スレNG）"""
@@ -1452,17 +1497,108 @@ class PostDialog(QDialog):
             "スレが期限で落ちた時、スレ本文のそうだねが10件以上なら、\n"
             "あいもげが次のスレを自動で立てます")
         self._aimg_ng_words: list = []
-        self._aimg_btn_ng = QPushButton("スレNG(0)")
-        self._aimg_btn_ng.setAutoDefault(False)
-        self._aimg_btn_ng.setDefault(False)
-        self._aimg_btn_ng.setToolTip(
+        self._aimg_btn_ng = self._aimg_mini_button(
+            "スレNG(0)",
             "このスレのレスで、拒否する本文（正規表現・1行に1つ・20個まで）。\n"
-            "スレを立てた後は変えられません")
-        self._aimg_btn_ng.clicked.connect(self._edit_aimg_ng_words)
+            "スレを立てた後は変えられません",
+            self._edit_aimg_ng_words)
         for x in (self._aimg_chk_img, self._aimg_chk_relay, self._aimg_btn_ng):
             h.addWidget(x)
         h.addStretch()
         return w
+
+    def _build_aimg_moderation(self) -> QWidget:
+        """スレごとの検閲の設定（サイトのスレ立てと同じ既定）。
+        性的な文・R-18画像は、板が R-18 のスレを許している時だけ選べる"""
+        import futaba2b_aimg as _ag
+        w = QWidget()
+        h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(6)
+
+        def _combo(items, cur, tip):
+            c = QComboBox()
+            for k, label in items:
+                c.addItem(label, k)
+            c.setCurrentIndex(max(0, [k for k, _ in items].index(cur)))
+            c.setToolTip(tip)
+            return c
+        _lv = list(_ag.MODERATION_LEVELS)
+        _yn = [("on", "禁止"), ("off", "許可")]
+        self._aimg_mod_excl = _combo(_lv, "standard", "排他・自治（仲間外れ・自治厨など）の書き込みを、どのくらい強く止めるか")
+        self._aimg_mod_abuse = _combo(_lv, "lenient", "誹謗中傷・脅迫の書き込みを、どのくらい強く止めるか")
+        self._aimg_mod_sexual = _combo(_yn, "on", "性的な文（R-18 のスレを許している板だけ選べます）")
+        self._aimg_mod_nsfw = _combo(_yn, "on", "R-18 画像（許すとスレに R18 のタグが付きます。\n"
+                                               "R-18 のスレを許している板だけ選べます）")
+        for c in (self._aimg_mod_sexual, self._aimg_mod_nsfw):
+            c.setEnabled(False)
+        for label, c in (("排他・自治", self._aimg_mod_excl), ("誹謗中傷・脅迫", self._aimg_mod_abuse),
+                         ("性的な文", self._aimg_mod_sexual), ("R-18画像", self._aimg_mod_nsfw)):
+            h.addWidget(QLabel(label))
+            h.addWidget(c)
+        h.addStretch()
+        return w
+
+    def _build_aimg_thread_extra(self) -> QWidget:
+        """保持期間（空ならあいもげの今の上限）とアンケート"""
+        from PySide6.QtGui import QIntValidator
+        w = QWidget()
+        h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(4)
+        h.addWidget(QLabel("保持期間"))
+        self._aimg_dur_h = QLineEdit(); self._aimg_dur_h.setFixedWidth(44)
+        self._aimg_dur_h.setValidator(QIntValidator(0, 9999, self._aimg_dur_h))
+        self._aimg_dur_m = QLineEdit(); self._aimg_dur_m.setFixedWidth(32)
+        self._aimg_dur_m.setValidator(QIntValidator(0, 59, self._aimg_dur_m))
+        h.addWidget(self._aimg_dur_h); h.addWidget(QLabel("時間"))
+        h.addWidget(self._aimg_dur_m); h.addWidget(QLabel("分"))
+        self._aimg_dur_lbl = QLabel("（空ならあいもげの今の上限）")
+        self._aimg_dur_lbl.setStyleSheet("color:#888;")
+        h.addWidget(self._aimg_dur_lbl)
+        h.addSpacing(10)
+        h.addWidget(self._build_aimg_poll_button())
+        h.addStretch()
+        return w
+
+    def _start_aimg_limits(self) -> None:
+        """保持期間の上限・R-18 のスレを立てられるかを裏で聞く（窓はすぐ開く）"""
+        import futaba2b_aimg as _ag
+        self._aimg_limits_ready.connect(self._apply_aimg_limits)
+        fetcher, slug = self._fetcher, _ag.slug_of(self._board.base_url)
+        import weakref as _wr2
+        ref = _wr2.ref(self)
+
+        def _run():
+            try:
+                lim = _ag.thread_limits(fetcher, slug)
+            except Exception as e:
+                print(f"[AIMG] 保持期間の上限: {e}")
+                lim = None
+            d = ref()
+            if d is not None:
+                try:
+                    d._aimg_limits_ready.emit(lim)
+                except RuntimeError:
+                    pass            # 窓はもう閉じられた
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _apply_aimg_limits(self, lim) -> None:
+        try:
+            if not isinstance(lim, dict):
+                self._aimg_dur_lbl.setText("（上限を聞けませんでした。空ならあいもげの今の上限）")
+                return
+            hi = round(float(lim.get("durationHours") or 0) * 60)
+            lo = int(lim.get("minimumMinutes") or 0)
+            self._aimg_dur_lbl.setText(
+                f"（空なら上限 {hi // 60}:{hi % 60:02d}・最小{lo}分）" if hi else "（空ならあいもげの今の上限）")
+            if lim.get("allowR18ThreadCreation"):
+                for c in (self._aimg_mod_sexual, self._aimg_mod_nsfw):
+                    c.setEnabled(True)
+                # サイトと同じく、R-18 を許す板では性的な文は「許可」から始める
+                self._aimg_mod_sexual.setCurrentIndex(1)
+            else:
+                for c in (self._aimg_mod_sexual, self._aimg_mod_nsfw):
+                    c.setCurrentIndex(0)
+                    c.setEnabled(False)
+        except RuntimeError:
+            pass                    # 窓はもう閉じられた
 
     def _edit_aimg_ng_words(self) -> None:
         cur = "\n".join(self._aimg_ng_words)
@@ -1477,13 +1613,82 @@ class PostDialog(QDialog):
         self._aimg_ng_words = [l.strip() for l in txt.splitlines() if l.strip()]
         self._aimg_btn_ng.setText(f"スレNG({len(self._aimg_ng_words)})")
 
+    # ── アンケート（スレ立て・返信の両方）──────────────────────────────
+    def _build_aimg_poll_button(self) -> QPushButton:
+        self._aimg_poll = None
+        self._aimg_btn_poll = self._aimg_mini_button(
+            "アンケート(なし)",
+            "アンケートを付けます（選択肢2〜5個・10〜1440分）。\n"
+            "選択肢の最後に「!正解」を付けるとクイズになります",
+            self._edit_aimg_poll)
+        return self._aimg_btn_poll
+
+    def _update_aimg_poll_button(self) -> None:
+        p = getattr(self, "_aimg_poll", None)
+        try:
+            self._aimg_btn_poll.setText(
+                f"アンケート({len(p['options'])}択・{p['durationMinutes']}分)" if p else "アンケート(なし)")
+        except (RuntimeError, AttributeError):
+            pass
+
+    def _edit_aimg_poll(self) -> None:
+        import futaba2b_aimg_post as _ap
+        cur = getattr(self, "_aimg_poll", None) or {"durationMinutes": 60, "options": ["", ""]}
+        dlg = QDialog(self)
+        dlg.setWindowTitle("アンケート（あいもげ）")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("選択肢（2〜5個・80字まで）。最後に「!正解」を付けた選択肢があるとクイズになります。"))
+        eds = []
+        for i in range(5):
+            e = QLineEdit(cur["options"][i] if i < len(cur["options"]) else "")
+            e.setPlaceholderText(f"選択肢{i + 1}" + ("" if i < 2 else "（なくてもよい）"))
+            e.setMaxLength(200)
+            lay.addWidget(e)
+            eds.append(e)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("受付"))
+        sp = QSpinBox(); sp.setRange(10, 1440); sp.setValue(int(cur.get("durationMinutes") or 60))
+        sp.setSuffix(" 分")
+        row.addWidget(sp); row.addStretch()
+        lay.addLayout(row)
+        bb = QDialogButtonBox()
+        b_ok = bb.addButton("付ける", QDialogButtonBox.ButtonRole.AcceptRole)
+        b_none = bb.addButton("付けない", QDialogButtonBox.ButtonRole.DestructiveRole)
+        bb.addButton("やめる", QDialogButtonBox.ButtonRole.RejectRole)
+        choice = {}
+        b_none.clicked.connect(lambda: (choice.__setitem__("none", True), dlg.accept()))
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        while True:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            if choice.get("none"):
+                self._aimg_poll = None
+                break
+            ok, why, p = _ap.check_poll({"durationMinutes": sp.value(),
+                                         "options": [e.text() for e in eds]})
+            if ok:
+                self._aimg_poll = p
+                break
+            QMessageBox.warning(dlg, "アンケート", why)
+        self._update_aimg_poll_button()
+
     def _aimg_thread_opts(self) -> dict:
         """スレ立ての時に送る選択（あいもげの板のスレ立てでなければ空）"""
         if self._resto or not self._is_aimg_board() or not hasattr(self, "_aimg_chk_img"):
             return {}
-        return {"allowImageReplies": self._aimg_chk_img.isChecked(),
-                "enableThreadRelay": self._aimg_chk_relay.isChecked(),
-                "threadNgWords": list(self._aimg_ng_words)}
+        o = {"allowImageReplies": self._aimg_chk_img.isChecked(),
+             "enableThreadRelay": self._aimg_chk_relay.isChecked(),
+             "threadNgWords": list(self._aimg_ng_words),
+             "moderation": {"text": {"sexual": self._aimg_mod_sexual.currentData(),
+                                     "exclusion": self._aimg_mod_excl.currentData(),
+                                     "abuse": self._aimg_mod_abuse.currentData()},
+                            "image": {"nsfw": self._aimg_mod_nsfw.currentData()}}}
+        hh, mm = self._aimg_dur_h.text().strip(), self._aimg_dur_m.text().strip()
+        if hh or mm:
+            o["duration"] = f"{int(hh or 0)}:{int(mm or 0):02d}"
+        return o
 
     def __init__(self, board: BoardInfo, fetcher: FutabaFetcher,
                  settings: AppSettings, resto: int = 0,
@@ -3167,6 +3372,11 @@ document.addEventListener('keydown',function(e){{
         _aopts = self._aimg_thread_opts()
         if _aopts:
             _info["aimg_thread_opts"] = _aopts   # あいもげのスレ立ての選択
+        _ropts = self._aimg_reply_opts()
+        if _ropts:
+            _info["aimg_reply_opts"] = _ropts    # あいもげの返信の選択
+        if self._is_aimg_board() and getattr(self, "_aimg_poll", None):
+            _info["aimg_poll"] = dict(self._aimg_poll)   # あいもげのアンケート
         def _do():
             try:
                 ok, msg, new_no = self._fetcher.post_res(
@@ -3334,6 +3544,9 @@ document.addEventListener('keydown',function(e){{
 
     def _on_result(self, ok: bool, msg: str, new_thread_no: int = 0):
         self._post_inflight = False
+        if ok and getattr(self, "_aimg_poll", None):
+            self._aimg_poll = None
+            self._update_aimg_poll_button()
         self._btn_post.setEnabled(True)
         # 通信が切れて確かめていた時の表示を戻す
         self._btn_post.setText(self._post_label)

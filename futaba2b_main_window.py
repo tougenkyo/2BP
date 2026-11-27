@@ -317,6 +317,13 @@ class MainWindow(QMainWindow):
         # タブアイコン設定シグナル（BGスレッド→メインスレッド）
         self._tab_icon_signal.connect(self._on_tab_icon_ready)
         self._main_thread_call.connect(lambda f: f())
+        # あいもげの本人への知らせ（自分の書き込みが検閲で消された）を画面に出す
+        try:
+            import futaba2b_aimg as _aimg_n
+            _aimg_n.notice_hook = (
+                lambda text: self._main_thread_call.emit(lambda t=text: self._show_aimg_notice(t)))
+        except Exception:
+            pass
         # 類似画像NG: 見た目のハッシュは裏のスレッドで作るので、出来上がったら
         # 表示中のスレを描き直して反映させる（初回だけ少し遅れて効く）
         self._dhash_redraw_at: float = 0.0
@@ -1153,6 +1160,18 @@ class MainWindow(QMainWindow):
             self._outer_tabs.setCurrentIndex(idx)
         self._update_placeholder_visibility()
         return pane
+
+    def _show_aimg_notice(self, text: str):
+        """あいもげからの本人への知らせ。下の欄に残し、閉じるまで出しておく（止めない窓）"""
+        try:
+            self._st_log.setText(text.splitlines()[0])
+        except Exception:
+            pass
+        box = QMessageBox(QMessageBox.Icon.Information, "あいもげからの知らせ", text,
+                          QMessageBox.StandardButton.Ok, self)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.setModal(False)
+        box.show()
 
     def _open_thread_url(self, url: str, target_res: int = 0):
         import futaba2b_aimg as _aimg

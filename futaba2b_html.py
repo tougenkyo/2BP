@@ -3199,8 +3199,11 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
                 _bt, _bc = '･3･', 'cat-badge-g'
             elif _em:
                 _bt, _bc = '他', 'cat-badge-g'
+            elif 'R18' in (getattr(e, 'tags', None) or []):
+                _bt, _bc = 'R18', 'cat-badge-r'     # あいもげの R-18 画像を許したスレ
             if _bt:
-                _thumb_badge = f'<span class="cat-badge {_bc}" title="{_e(_em) or "ID"}">{_bt}</span>'
+                _btt = _e(_em) or ("R-18 画像を許したスレ" if _bt == "R18" else "ID")
+                _thumb_badge = f'<span class="cat-badge {_bc}" title="{_btt}">{_bt}</span>'
 
         # 隔離スレは右下にオレンジの隔離バッジを表示
         # （履歴表示では隔離合成そのものを行わないため出さない。右下は自書バッジが使う）

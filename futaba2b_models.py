@@ -177,6 +177,8 @@ class CatalogEntry:
     # ため、元のふたば上のサムネURLをここに残す。空なら thumb_url を使う。
     ng_thumb_url: str = ""
     board: Optional[BoardInfo] = None
+    # あいもげのスレのタグ（［ゲーム］［R18］など）。カタログの検索欄でも当たる
+    tags: list = field(default_factory=list)
 
 
 # ── 板内検索（ふたばの検索モード mode=search）───────────────────────────────
