@@ -273,14 +273,17 @@ def _err_text(r) -> str:
     return f"{r.status_code} {r.reason or ''}".strip() + (f" ({msg})" if msg else "")
 
 
-def _get_json(session, path: str, slug: str, timeout: float, params=None):
+def _get_json(session, path: str, slug: str, timeout: float, params=None, headers=None):
     """GET して (JSON, 応答, エラー文字)。502/503/504 は少し待って2回まで取り直す（GET だけ）"""
     url = API + path
     r = None
+    h = api_headers(slug)
+    if headers:
+        h.update(headers)
     for wait in (0.0, 1.0, 2.0):
         if wait:
             time.sleep(wait)
-        r = session.get(url, headers=api_headers(slug), params=params, timeout=timeout)
+        r = session.get(url, headers=h, params=params, timeout=timeout)
         if r.status_code not in (502, 503, 504):
             break
         print(f"[AIMG] {r.status_code} → 取り直す  {url}")
@@ -393,9 +396,58 @@ def _extra_lines(post: dict) -> list:
             out.append(f"[添付{i}] {a['originalUrl']}")
     poll = post.get("poll")
     if isinstance(poll, dict) and poll.get("options"):
-        out.append("【クイズ】" if poll.get("isQuiz") else "【アンケート】")
-        for i, o in enumerate(poll["options"], start=1):
-            out.append(f"　{i}. {o.get('label', '')}")
+        out += poll_lines(poll, post.get("_pollState"))
+    out += [x for x in (post.get("_relayLines") or []) if isinstance(x, str)]
+    return out
+
+
+def poll_closed(poll: dict, state: Optional[dict] = None, now: Optional[float] = None) -> bool:
+    """アンケートが締め切られたか（クイズは期限でなく、スレが閉じる・落ちるまで受け付ける）"""
+    if state and state.get("isClosed"):
+        return True
+    if poll.get("isQuiz"):
+        return False
+    c = _parse_iso(poll.get("closesAt", ""))
+    return c is not None and c.timestamp() <= (now if now is not None else time.time())
+
+
+def poll_lines(poll: dict, state: Optional[dict] = None) -> list:
+    """アンケートを本文の後ろに出す行。結果が届いていれば票数・自分の回答も出す"""
+    state = state if isinstance(state, dict) else {}
+    head = "【クイズ】" if poll.get("isQuiz") else "【アンケート】"
+    if poll_closed(poll, state):
+        head += "（締め切りました）"
+    elif not poll.get("isQuiz"):
+        c = _parse_iso(poll.get("closesAt", ""))
+        if c is not None:
+            head += f"（{c.astimezone(_JST):%m/%d %H:%M}まで）"
+    out = [head]
+    res = state.get("results") if isinstance(state.get("results"), dict) else {}
+    counts = {}
+    for o in res.get("options") or []:
+        try:
+            counts[o.get("optionId")] = int(o.get("voteCount") or 0)
+        except (TypeError, ValueError):
+            pass
+    try:
+        total = int(res.get("totalVotes") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    correct = set(state.get("correctOptionIds") or [])
+    sel = state.get("selectedOptionId")
+    for i, o in enumerate(poll.get("options") or [], start=1):
+        line = f"　{i}. {o.get('label', '')}"
+        oid = o.get("id")
+        if res:
+            n = counts.get(oid, 0)
+            line += f"　{n}票" + (f"（{round(n * 100 / total)}%）" if total else "")
+        if oid in correct:
+            line += "　○正解"
+        if sel and oid == sel:
+            line += "　←回答済み"
+        out.append(line)
+    if res:
+        out.append(f"　計{total}票")
     return out
 
 
@@ -576,6 +628,74 @@ def _index_posts(slug: str, tid: str, posts) -> None:
                 _refs[(slug, n)] = (p["id"], tid, int(p.get("seq") or 0))
 
 
+# ── アンケート（右クリックの「アンケートに答える」で使う）──────────────────
+_polls_lock = threading.Lock()
+_polls: dict = {}             # (slug, No) → {"pid", "tid", "seq", "poll", "state"}
+_POLLS_MAX = 3000
+
+
+def _remember_polls(slug: str, tid: str, posts) -> None:
+    with _polls_lock:
+        for p in posts:
+            n = _post_no(p)
+            pl = p.get("poll")
+            if not n or not isinstance(pl, dict) or not pl.get("options"):
+                continue
+            _old = _polls.get((slug, n)) or {}
+            _polls[(slug, n)] = {"pid": p.get("id", ""), "tid": tid or p.get("threadId", ""),
+                                 "seq": int(p.get("seq") or 0), "poll": pl,
+                                 "state": p.get("_pollState") or _old.get("state")}
+        if len(_polls) > _POLLS_MAX:
+            for k in list(_polls.keys())[:len(_polls) - _POLLS_MAX]:
+                del _polls[k]
+
+
+def poll_of(slug: str, no: int) -> Optional[dict]:
+    """そのレスのアンケート（無ければ None）"""
+    with _polls_lock:
+        v = _polls.get((slug, int(no or 0)))
+        return dict(v) if v else None
+
+
+def set_poll_state(slug: str, no: int, state: dict) -> None:
+    with _polls_lock:
+        v = _polls.get((slug, int(no or 0)))
+        if v is not None and isinstance(state, dict):
+            v["state"] = state
+
+
+def viewer_headers(fetcher, slug: str) -> dict:
+    """本人向けの表示（アンケートの自分の回答など）に使う、許可の資格と削除キー"""
+    h = {}
+    try:
+        import futaba2b_aimg_post as _ap
+        _cs, tok = _ap.credential_for(slug)
+        if tok:
+            h["x-aimg-token"] = tok
+    except Exception:
+        pass
+    dk = (getattr(getattr(fetcher, "_settings", None), "delete_key", "") or "")[:64]
+    if dk:
+        h["x-aimg-delete-key"] = urllib.parse.quote(dk, safe="")
+    return h
+
+
+def poll_states(fetcher, slug: str, uid: str) -> dict:
+    """スレのアンケートの今の状態（票数・自分の回答）。{seq: 状態}"""
+    st, _r, err = _get_json(fetcher.session, f"/threads/{uid}/state", slug, fetcher.timeout,
+                            headers=viewer_headers(fetcher, slug))
+    out = {}
+    for s in (st or {}).get("postStates") or []:
+        if isinstance(s, dict) and isinstance(s.get("poll"), dict):
+            try:
+                out[int(s.get("seq") or 0)] = s["poll"]
+            except (TypeError, ValueError):
+                pass
+    if st is None:
+        print(f"[AIMG] アンケートの状態を取れません: {err}")
+    return out
+
+
 def post_ref(fetcher, slug: str, no: int):
     """(投稿のUUID, スレのUUID, seq)。覚えていなければ手元の控えの htm から探す"""
     with _refs_lock:
@@ -714,6 +834,28 @@ def _resolve_uuid(fetcher, slug: str, no: int) -> str:
     return lookup_uuid(slug, no)
 
 
+def _relay_lines(fetcher, slug: str, data: dict, posts: list) -> None:
+    """次スレの自動作成をしたスレなら、前スレ・次スレの URL をスレ本文の後ろへ足す
+    （スレ本文の dict に "_relayLines" として入れる）"""
+    rl = data.get("threadRelay")
+    if not isinstance(rl, dict):
+        return
+    op = next((p for p in posts if int(p.get("seq") or 0) == 0), None)
+    if op is None:
+        return
+    lines = []
+    for key, label in (("previousThreadId", "前スレ"), ("nextThreadId", "次スレ")):
+        tid = str(rl.get(key) or "")
+        # サイトのスレの URL（2BP ではタブで開く。No は開く時に調べる）
+        if re.fullmatch(r"[0-9a-fA-F-]{36}", tid):
+            lines.append(f"【{label}】 {SITE}/b/{slug}/thread/{tid.lower()}")
+    st = rl.get("state")
+    if rl.get("enabled") and st in ("WAITING", "PENDING") and not rl.get("nextThreadId"):
+        lines.append("【次スレ】 期限で落ちた時、そうだねが10件以上なら自動で立ちます")
+    if lines:
+        op["_relayLines"] = lines
+
+
 def fetch_thread(fetcher, board, no: int):
     """FutabaFetcher.fetch_thread と同じ約束で ThreadData を返す。
 
@@ -753,6 +895,27 @@ def fetch_thread(fetcher, board, no: int):
         return _from_cache(err)
     now = _server_now(r)
     posts = [p for p in (data.get("posts") or []) if isinstance(p, dict)]
+    if any(isinstance(p.get("poll"), dict) for p in posts):
+        # アンケートの票数・自分の回答は、スレの中身とは別（本人向けの状態）に取る。
+        # 過去ログのスレは中身に最後の状態が入っている
+        ps = {}
+        for s in data.get("postStates") or []:
+            if isinstance(s, dict) and isinstance(s.get("poll"), dict):
+                ps[int(s.get("seq") or 0)] = s["poll"]
+        if not ps:
+            try:
+                ps = poll_states(fetcher, slug, uid)
+            except Exception as e:
+                print(f"[AIMG] アンケートの状態: {e}")
+        for p in posts:
+            if isinstance(p.get("poll"), dict) and int(p.get("seq") or 0) in ps:
+                p["_pollState"] = ps[int(p.get("seq") or 0)]
+        _remember_polls(slug, uid, posts)
+    # 次スレの自動作成（スレ立ての選択）。前スレ・次スレがあればスレ本文の後ろに出す
+    try:
+        _relay_lines(fetcher, slug, data, posts)
+    except Exception as e:
+        print(f"[AIMG] 前スレ・次スレ: {e}")
     _remember_recent(uid, posts, data, now, r)
     old = fetcher._load_thread_cache(url) or ""
     html = build_thread_html(data, board, no, now, old_html=old)
@@ -801,6 +964,7 @@ def _posts_to_res(fetcher, board, posts: list, show_id: bool, tid: str = "") -> 
     slug = slug_of(board.base_url)
     if tid:
         _index_posts(slug, tid, posts)    # そうだね等で使う（No → 投稿の UUID）
+        _remember_polls(slug, tid, posts)
     out = []
     for p in posts:
         if not _post_no(p):
@@ -1138,6 +1302,82 @@ def search_board(fetcher, board, keyword: str, scope: str = "all"):
         print(f"[AIMG] 検索: どのスレか分からないレス {unknown}件は出していません")
     res.hits.sort(key=lambda h: h.no)
     print(f"[AIMG] 検索 [{slug}] {kw!r} → {len(res.hits)}件（問い合わせ {asked}）")
+    return res
+
+
+ARCHIVE_LIMIT = 30              # 過去ログを1回に出す数（スレの No を1つずつ引くので多くしない）
+
+
+def search_archive(fetcher, board, keyword: str = "", page: int = 1):
+    """あいもげの過去ログ（GET /archive/{slug}）→ SearchResult（source="aimg_archive"）。
+    語が空なら、新しく過去ログへ入った順に出す。語はスレ本文だけを探す。
+    一覧にはスレ本文の No が無いので、知らないスレは最初の束を引いて No を知る。"""
+    from futaba2b_models import SearchResult, SearchHit
+    from concurrent.futures import ThreadPoolExecutor
+    kw = (keyword or "").strip()
+    slug = slug_of(board.base_url)
+    res = SearchResult(keyword=kw, board_url=board.base_url, source="aimg_archive")
+    if len(kw) > 100:
+        res.error = "検索する語が長すぎます（あいもげは100字まで）"
+        return res
+    params = {"page": max(1, int(page or 1)), "limit": ARCHIVE_LIMIT}
+    if kw:
+        params["q"] = kw
+        params["scope"] = "op"
+    try:
+        data, r, err = _get_json(fetcher.session, f"/archive/{slug}", slug, fetcher.timeout,
+                                 params=params)
+    except Exception as e:
+        res.error = f"接続エラー: {e}"
+        return res
+    if data is None:
+        res.error = err or "過去ログを取れませんでした"
+        return res
+    try:
+        res.server_now = datetime.datetime.fromtimestamp(
+            _server_now(r), _JST).strftime("%H:%M:%S")
+    except Exception:
+        pass
+    try:
+        res.scanned = int((data.get("pagination") or {}).get("total") or 0)   # 全部で何スレか
+    except (TypeError, ValueError):
+        res.scanned = 0
+    threads = [t for t in (data.get("threads") or []) if isinstance(t, dict) and t.get("threadId")]
+    nos = {t["threadId"]: uuid_to_no(slug, t["threadId"]) for t in threads}
+    todo = [u for u, n in nos.items() if not n]
+    if todo:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for u, n in zip(todo, ex.map(lambda u: _op_no_of(fetcher, slug, u), todo)):
+                nos[u] = n
+    unknown = 0
+    for t in threads:
+        no = nos.get(t["threadId"]) or 0
+        if not no:
+            unknown += 1
+            continue
+        th = to_virtual_image(t["thumbnailUrl"], slug, "thumb") if t.get("thumbnailUrl") else ""
+        tags = [str(g.get("name")) for g in (t.get("tags") or [])
+                if isinstance(g, dict) and isinstance(g.get("name"), str)]
+        arc = _parse_iso(t.get("archivedAt", ""))
+        sub = f"レス{int(t.get('replyCount') or 0)}件"
+        if arc is not None:
+            sub += f"・{arc.astimezone(_JST):%m/%d %H:%M}に過去ログへ"
+        if tags:
+            sub += "　" + " ".join(f"［{x}］" for x in tags)
+        body = t.get("opExcerpt") or ""
+        res.hits.append(SearchHit(
+            no=no, resto=0,
+            datetime_str=futaba_datetime(t.get("archivedAt", "")),
+            subject=sub,
+            comment_html=_search_com_html(body),
+            comment_text=body,
+            image_url=th, thumb_url=th,
+            image_name=th.rsplit("/", 1)[-1] if th else "",
+        ))
+    if unknown:
+        print(f"[AIMG] 過去ログ: No の分からないスレ {unknown}件は出していません")
+    print(f"[AIMG] 過去ログ [{slug}] {kw!r} p{params['page']} → {len(res.hits)}件 / 全{res.scanned}"
+          f"（問い合わせ {len(todo)}）")
     return res
 
 

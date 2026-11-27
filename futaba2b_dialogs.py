@@ -1422,7 +1422,7 @@ class PostDialog(QDialog):
         except Exception:
             return False
 
-    def _aimg_adjust_fields(self, is_new_thread: bool) -> None:
+    def _aimg_adjust_fields(self, is_new_thread: bool, form=None) -> None:
         """あいもげの板では、使えない欄を押せなくする。
         名前・題名はあいもげに無く、入れても送られない（以前は黙って捨てていた）。
         スレ立てのメール欄は「id表示」だけ効く（ip表示・・3・ は無い）。"""
@@ -1437,6 +1437,53 @@ class PostDialog(QDialog):
             for b in list(self._mail_btns):
                 if b.text() != "id表示":
                     b.setVisible(False)
+            if form is not None:
+                form.addRow("あいもげ", self._build_aimg_thread_opts())
+
+    def _build_aimg_thread_opts(self) -> QWidget:
+        """あいもげのスレ立てだけにある選択（レスへの画像・次スレの自動作成・スレNG）"""
+        w = QWidget()
+        h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(8)
+        self._aimg_chk_img = QCheckBox("レスに画像を許す")
+        self._aimg_chk_img.setChecked(True)
+        self._aimg_chk_img.setToolTip("外すと、このスレのレスには画像を付けられなくなります")
+        self._aimg_chk_relay = QCheckBox("次スレを自動で立てる")
+        self._aimg_chk_relay.setToolTip(
+            "スレが期限で落ちた時、スレ本文のそうだねが10件以上なら、\n"
+            "あいもげが次のスレを自動で立てます")
+        self._aimg_ng_words: list = []
+        self._aimg_btn_ng = QPushButton("スレNG(0)")
+        self._aimg_btn_ng.setAutoDefault(False)
+        self._aimg_btn_ng.setDefault(False)
+        self._aimg_btn_ng.setToolTip(
+            "このスレのレスで、拒否する本文（正規表現・1行に1つ・20個まで）。\n"
+            "スレを立てた後は変えられません")
+        self._aimg_btn_ng.clicked.connect(self._edit_aimg_ng_words)
+        for x in (self._aimg_chk_img, self._aimg_chk_relay, self._aimg_btn_ng):
+            h.addWidget(x)
+        h.addStretch()
+        return w
+
+    def _edit_aimg_ng_words(self) -> None:
+        cur = "\n".join(self._aimg_ng_words)
+        txt, ok = QInputDialog.getMultiLineText(
+            self, "スレNG（あいもげ）",
+            "このスレのレスで拒否する本文を、1行に1つ書いてください（正規表現・20個まで）。\n"
+            "例: 宣伝  /  https?://\n"
+            "スレを立てた後は変えられません。",
+            cur)
+        if not ok:
+            return
+        self._aimg_ng_words = [l.strip() for l in txt.splitlines() if l.strip()]
+        self._aimg_btn_ng.setText(f"スレNG({len(self._aimg_ng_words)})")
+
+    def _aimg_thread_opts(self) -> dict:
+        """スレ立ての時に送る選択（あいもげの板のスレ立てでなければ空）"""
+        if self._resto or not self._is_aimg_board() or not hasattr(self, "_aimg_chk_img"):
+            return {}
+        return {"allowImageReplies": self._aimg_chk_img.isChecked(),
+                "enableThreadRelay": self._aimg_chk_relay.isChecked(),
+                "threadNgWords": list(self._aimg_ng_words)}
 
     def __init__(self, board: BoardInfo, fetcher: FutabaFetcher,
                  settings: AppSettings, resto: int = 0,
@@ -1577,8 +1624,8 @@ class PostDialog(QDialog):
         sub_lay.addWidget(self._btn_post)
         sub_lay.addStretch()
         form.addRow("題名", sub_lay)
+        self._aimg_adjust_fields(is_new_thread, form)
         lay.addLayout(form)
-        self._aimg_adjust_fields(is_new_thread)
 
         # ── コメント / 手書き エリア（左サイドバー + QStackedWidget）──────
         from PySide6.QtWidgets import QStackedWidget
@@ -3117,6 +3164,9 @@ document.addEventListener('keydown',function(e){{
         self._btn_post.setEnabled(False)
         self._post_inflight = True
         _info: dict = {}     # 通信が切れた時に載ったかを確かめる材料（post_res が入れる）
+        _aopts = self._aimg_thread_opts()
+        if _aopts:
+            _info["aimg_thread_opts"] = _aopts   # あいもげのスレ立ての選択
         def _do():
             try:
                 ok, msg, new_no = self._fetcher.post_res(

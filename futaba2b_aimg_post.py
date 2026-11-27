@@ -553,8 +553,24 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
             return False, (f"この形式（{_m}）は、この板に添付できません。\n"
                            f"添付できる形式: {', '.join(x.split('/')[-1] for x in mimes)}"), 0
     sage = "sage" in (email or "").lower()
+    # スレ立ての選択（レスへの画像・次スレの自動作成・スレNG）。返信では使わない
+    topts = {}
+    if not resto:
+        _o = (info or {}).get("aimg_thread_opts") or {}
+        if "allowImageReplies" in _o:
+            topts["allowImageReplies"] = bool(_o["allowImageReplies"])
+        if _o.get("enableThreadRelay"):
+            topts["enableThreadRelay"] = True
+        ngs = [str(x).strip() for x in (_o.get("threadNgWords") or []) if str(x).strip()]
+        if ngs:
+            if len(ngs) > 20:
+                return False, f"スレNGは20個までです（今は{len(ngs)}個）", 0
+            long_ = next((x for x in ngs if len(x.encode("utf-16-le")) // 2 > 500), "")
+            if long_:
+                return False, f"スレNGの1つが長すぎます（500字まで）: {long_[:30]}…", 0
+            topts["threadNgWords"] = ngs
     key = json.dumps([slug, int(resto or 0), body, sage, dkey,
-                      bool(not resto and "id表示" in (email or "")),
+                      bool(not resto and "id表示" in (email or "")), topts,
                       [hashlib.sha256(f[0]).hexdigest() for f in files]], ensure_ascii=False)
     rid = _request_id_for(key)
     tid = ""
@@ -586,8 +602,11 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         if not resto and "id表示" in (email or ""):
             # あいもげも、スレ立ての時にメール欄（ACT欄）へ「id表示」でID表示のスレになる
             req["showId"] = True
-        path = f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
-        print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  sage={sage}")
+        req.update(topts)
+        path =f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
+        print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  sage={sage}"
+              + (f"  選択={ {k: (len(v) if isinstance(v, list) else v) for k, v in topts.items()} }"
+                 if topts else ""))
         r = _post_json(s, path, req, slug=slug, token=tok)
     except Exception as e:
         # 載ったか分からない。自動では送り直さない（同じ内容なら同じ requestId で送るので、
@@ -664,6 +683,125 @@ def react(fetcher, board, no: int, kind: str) -> tuple:
         except Exception:
             pass
     return True, "登録しました", cnt
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# アンケートへの回答・通報
+# ══════════════════════════════════════════════════════════════════════════════
+
+_ACCOUNT_ERR_TEXT = {
+    "ACCOUNT_REQUIRED": "あいもげの{0}は、設定の削除キーで一度書き込んだ後に使えます。",
+    "ROLE_FORBIDDEN": "あいもげに、{0}を止められています。",
+}
+
+
+def _account_error(r, what: str, slug: str, cred_slug: str) -> str:
+    code, msg = _err(r)
+    t = _token_rejected(r, code, slug, cred_slug)
+    if t:
+        return t
+    if code in _ACCOUNT_ERR_TEXT:
+        return _ACCOUNT_ERR_TEXT[code].format(what)
+    return msg or f"{r.status_code} {code}"
+
+
+def vote(fetcher, board, no: int, option_id: str) -> tuple:
+    """アンケートに答える。(成功したか, 文, 今の状態 or None)
+
+    同じ選択肢を送り直しても票は増えない（あいもげが今の状態を返す）。
+    1回だけ送り、自動では送り直さない。"""
+    slug = G.slug_of(board.base_url)
+    cred_slug, tok = credential_for(slug)
+    if not tok:
+        return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）", None
+    pinfo = G.poll_of(slug, int(no))
+    if not pinfo or not pinfo.get("pid"):
+        return False, "このレスのアンケートが分かりません（スレを読み直してください）", None
+    if option_id not in [o.get("id") for o in (pinfo.get("poll") or {}).get("options") or []]:
+        return False, "選んだ答えが、このアンケートにありません", None
+    dkey = _delete_key_of(fetcher)
+    if not dkey:
+        return False, "削除キーが空です（あいもげのアンケートは削除キーが要ります）", None
+    try:
+        r = _post_json(fetcher.session, f"/posts/{pinfo['pid']}/poll/vote",
+                       {"optionId": option_id}, slug=slug, token=tok,
+                       delete_key=dkey, method="PUT")
+    except Exception as e:
+        return False, f"送れませんでした（答えられたかは分かりません）: {e}", None
+    if r.status_code == 200:
+        st = r.json() or {}
+        G.set_poll_state(slug, int(no), st)
+        print(f"[AIMG] アンケート 回答  No.{no}")
+        return True, "回答しました", st
+    code, msg = _err(r)
+    print(f"[AIMG] アンケート 失敗 {r.status_code} {code} {msg[:80]}")
+    if r.status_code == 409:
+        st = None
+        try:
+            st = (r.json() or {}).get("poll")
+        except Exception:
+            pass
+        if isinstance(st, dict):
+            G.set_poll_state(slug, int(no), st)
+        if isinstance(st, dict) and st.get("isClosed"):
+            return False, msg or "このアンケートは締め切られました", st
+        return False, msg or "このアンケートには、もう別の答えで回答しています", st
+    if r.status_code == 404:
+        return False, msg or "このアンケートは見つからないか、見られません", None
+    return False, _account_error(r, "アンケート", slug, cred_slug), None
+
+
+# 通報の訳（あいもげの reason）
+REPORT_REASONS = (
+    ("spam", "スパム・荒らし"),
+    ("illegal", "違法な内容"),
+    ("nsfw_violation", "R-18の決まりに反する"),
+    ("other", "その他"),
+)
+
+
+def report(fetcher, board, no: int, reason: str, detail: str = "") -> tuple:
+    """そのレスをあいもげへ通報する（範囲はそのレス1件）。(成功したか, 文)
+
+    1回だけ送る。同じレスの通報は、あいもげが受付済み（409）として断る。"""
+    if reason not in [k for k, _ in REPORT_REASONS]:
+        return False, "通報の訳が正しくありません"
+    detail = (detail or "").strip()
+    if len(detail) > 200:
+        return False, f"補足が長すぎます（{len(detail)}字。200字まで）"
+    slug = G.slug_of(board.base_url)
+    cred_slug, tok = credential_for(slug)
+    if not tok:
+        return False, NEED_AUTH + "\n（設定メニュー →「あいもげの書き込みを許可する」）"
+    ref = G.post_ref(fetcher, slug, int(no))
+    if not ref:
+        return False, "このレスがあいもげのどの書き込みか分かりません（スレを読み直してください）"
+    pid, tid, seq = ref
+    dkey = _delete_key_of(fetcher)
+    if not dkey:
+        return False, "削除キーが空です（あいもげの通報は削除キーが要ります）"
+    body = {"fromSeq": int(seq), "toSeq": int(seq), "reason": reason}
+    if detail:
+        body["detail"] = detail
+    try:
+        r = _post_json(fetcher.session, f"/threads/{tid}/report", body,
+                       slug=slug, token=tok, delete_key=dkey)
+    except Exception as e:
+        return False, f"送れませんでした（届いたかは分かりません）: {e}"
+    if r.status_code in (200, 201):
+        print(f"[AIMG] 通報 受付  No.{no}  seq={seq}  {reason}")
+        return True, "通報しました"
+    code, msg = _err(r)
+    print(f"[AIMG] 通報 失敗 {r.status_code} {code} {msg[:80]}")
+    if r.status_code == 409:
+        return False, "このレスは、もう通報してあります"
+    if r.status_code == 429:
+        ra = r.headers.get("Retry-After") if getattr(r, "headers", None) else None
+        return False, ("通報の回数の制限に当たりました（板ごとに1時間5件まで）"
+                       + (f"\n（{ra}秒待ってください）" if ra else ""))
+    if r.status_code == 404:
+        return False, msg or "このレスは、もう消されているか見つかりません"
+    return False, _account_error(r, "通報", slug, cred_slug)
 
 
 def delete_post(fetcher, board, no: int, pwd: str, onlyimg: bool = False) -> tuple:

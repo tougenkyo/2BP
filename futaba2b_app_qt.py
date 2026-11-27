@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.571"
+APP_VER = "0.9.572"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -6649,7 +6649,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
     _subdir_checked   = Signal(str, bool)  # 保存先にサブフォルダがあるかを調べ終えた（BG→UI）
     _sodane_signal    = Signal(int, int) # (no, count) そうだね更新
     _toast_signal     = Signal(str)      # ページ下部に短い知らせを出す（BG→UI）
-    _hz_ready         = Signal(object, int)  # (縮めた QImage, 世代) 画像のオンマウス拡大（BG→UI）
+    _aimg_done        = Signal(str, str, bool, bool)  # あいもげのアンケート・通報の結果（題, 文, 成功, 描き直す）
+    _hz_ready        = Signal(object, int)  # (縮めた QImage, 世代) 画像のオンマウス拡大（BG→UI）
     status_info       = Signal(object)  # ステータスバー更新用
     _del_result       = Signal(bool, str)  # 削除結果
     thread_loaded         = Signal(int, int)   # (thread_no, new_count) 未読バッジ用
@@ -6709,6 +6710,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._subdir_checked.connect(self._on_subdir_checked)
         self._sodane_signal.connect(self._apply_sodane_js)
         self._toast_signal.connect(self._show_toast)
+        self._aimg_done.connect(self._on_aimg_done)
         self._del_result.connect(self._on_del_result)
         self._pending_scroll  = 0
         # 再描画をまたいで位置を戻すための目印 (レスNo, そのレス上端からのズレpx)
@@ -9516,7 +9518,113 @@ class ThreadView(_MouseGestureMixin, QWidget):
             menu.addSeparator()
             act_ng = menu.addAction(f"No.{res_no} をNGにする…")
             act_ng.triggered.connect(lambda: self._on_ng(res_no))
+        # あいもげにだけある物（アンケートへの回答・運営への通報）
+        if (res_no > 0 and not self._is_log and self._board is not None
+                and _aimg.is_aimg_board(self._board)):
+            menu.addSeparator()
+            if _aimg.poll_of(_aimg.slug_of(self._board.base_url), res_no):
+                act_vote = menu.addAction(f"No.{res_no} のアンケートに答える…")
+                act_vote.triggered.connect(lambda: self._aimg_vote(res_no))
+            act_rep = menu.addAction(f"No.{res_no} をあいもげに通報する…")
+            act_rep.triggered.connect(lambda: self._aimg_report(res_no))
         return menu
+
+    # ── あいもげ: アンケートへの回答・通報 ───────────────────────────────
+    def _aimg_vote(self, no: int):
+        """右クリック →「アンケートに答える」。選んだ答えを1回だけ送る"""
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        board, fetcher = self._board, self._fetcher
+        if board is None:
+            return
+        pinfo = _aimg.poll_of(_aimg.slug_of(board.base_url), no)
+        if not pinfo:
+            return
+        poll = pinfo.get("poll") or {}
+        st = pinfo.get("state") or {}
+        kind = "クイズ" if poll.get("isQuiz") else "アンケート"
+        if _aimg.poll_closed(poll, st):
+            QMessageBox.information(self, kind, f"No.{no} の{kind}は締め切られました。")
+            return
+        opts = [o for o in (poll.get("options") or []) if o.get("id")]
+        labels = [f"{i}. {o.get('label', '')}" for i, o in enumerate(opts, start=1)]
+        if not labels:
+            return
+        sel = st.get("selectedOptionId")
+        cur = next((i for i, o in enumerate(opts) if o.get("id") == sel), 0)
+        note = ("もう答えています（別の答えには変えられません）。" if sel
+                else "答えた後は変えられません。")
+        item, ok = QInputDialog.getItem(
+            self, f"{kind}に答える", f"No.{no} の{kind}に答えます。\n{note}",
+            labels, cur, False)
+        if not ok or item not in labels:
+            return
+        oid = opts[labels.index(item)]["id"]
+
+        def _do():
+            import futaba2b_aimg_post as _ap
+            try:
+                ok2, msg, state = _ap.vote(fetcher, board, no, oid)
+            except Exception as e:
+                ok2, msg, state = False, f"{type(e).__name__}: {e}", None
+            text = msg
+            if isinstance(state, dict) and state.get("results"):
+                text += "\n\n" + "\n".join(_aimg.poll_lines(poll, state))
+            self._aimg_done.emit(kind, text, bool(ok2), isinstance(state, dict))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _aimg_report(self, no: int):
+        """右クリック →「あいもげに通報する」。訳と補足を選んでもらって1回だけ送る"""
+        from PySide6.QtWidgets import (QDialog, QVBoxLayout, QLabel, QComboBox,
+                                       QLineEdit, QDialogButtonBox)
+        import futaba2b_aimg_post as _ap
+        board, fetcher = self._board, self._fetcher
+        if board is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("あいもげに通報する")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(f"No.{no} を、あいもげの運営へ通報します。\n"
+                             "（板ごとに1時間5件まで・同じレスは1回だけ）"))
+        cmb = QComboBox()
+        for k, label in _ap.REPORT_REASONS:
+            cmb.addItem(label, k)
+        lay.addWidget(QLabel("訳"))
+        lay.addWidget(cmb)
+        ed = QLineEdit()
+        ed.setMaxLength(200)
+        ed.setPlaceholderText("補足（なくてもよい・200字まで）")
+        lay.addWidget(ed)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("通報する")
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("やめる")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        reason, detail = cmb.currentData(), ed.text()
+
+        def _do():
+            try:
+                ok2, msg = _ap.report(fetcher, board, no, reason, detail)
+            except Exception as e:
+                ok2, msg = False, f"{type(e).__name__}: {e}"
+            self._aimg_done.emit("通報", msg, bool(ok2), False)
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _on_aimg_done(self, title: str, text: str, ok: bool, reload: bool):
+        from PySide6.QtWidgets import QMessageBox
+        if not self._is_alive():
+            return
+        if ok:
+            self._show_toast(f"{title}: {text.splitlines()[0] if text else ''}")
+            if len(text.splitlines()) > 1:
+                QMessageBox.information(self, title, text)
+        else:
+            QMessageBox.warning(self, title, text or "できませんでした")
+        if reload:
+            self.reload_thread()      # 票数・自分の回答を描き直す
 
     def _open_url_external(self, url: str):
         """URLを外部ブラウザで開く"""
@@ -14497,8 +14605,10 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
             "ふたば … 板の検索窓と同じ。板全体が対象だが、短い語・よくある語だと\n"
             "　　　　　途中で打ち切られて古いところしか返らない\n"
             "手元のキャッシュ … 開いたことのあるスレだけが対象。そのかわり\n"
-            "　　　　　新しいスレから最後まで探す。落ちたスレも残っていれば拾える")
-        self._src.currentIndexChanged.connect(lambda _: self.run_search())
+            "　　　　　新しいスレから最後まで探す。落ちたスレも残っていれば拾える\n"
+            "過去ログ … あいもげの板だけ。過去ログのスレ本文を探す。\n"
+            "　　　　　語が空なら、新しく過去ログへ入った順に出す")
+        self._src.currentIndexChanged.connect(lambda _: (self._label_source(), self.run_search()))
         tb.addWidget(self._src)
         # 「NGにした」「削除依頼を出した」スレを結果に出すかどうか。
         # 出す方に倒しても印は付くので、やったかどうかは分かる。
@@ -14597,12 +14707,33 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         self._label_source()
 
     def _label_source(self):
-        """検索先の1つ目の名前を板に合わせる（あいもげの板では「あいもげ」）"""
+        """検索先の1つ目の名前を板に合わせる（あいもげの板では「あいもげ」）。
+        あいもげの板には3つ目に「過去ログ」を出す（語が空なら新しい順の一覧）"""
         try:
             _ag = _aimg.is_aimg_board(self._board)
-            self._src.setItemText(0, "あいもげ" if _ag else "ふたば")
+            self._src.blockSignals(True)
+            try:
+                self._src.setItemText(0, "あいもげ" if _ag else "ふたば")
+                if _ag and self._src.count() < 3:
+                    self._src.addItem("過去ログ")
+                elif not _ag and self._src.count() >= 3:
+                    if self._src.currentIndex() >= 2:
+                        self._src.setCurrentIndex(0)
+                    self._src.removeItem(2)
+            finally:
+                self._src.blockSignals(False)
+            self._edit.setPlaceholderText(
+                "空のまま検索すると過去ログを新しい順に出します（語はスレ本文を探す）"
+                if self._is_archive() else "板全体の本文を検索（3文字以上が確実）")
         except Exception:
             pass
+
+    def _is_archive(self) -> bool:
+        """検索先が「過去ログ」（あいもげの板だけにある）か"""
+        try:
+            return self._src.currentIndex() == 2 and _aimg.is_aimg_board(self._board)
+        except RuntimeError:
+            return False
 
     def search(self, board: BoardInfo, keyword: str):
         """板とキーワードを与えて検索する（タブを開いた側から呼ぶ）"""
@@ -14613,6 +14744,8 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
 
     def tab_label(self) -> str:
         kw = (self._keyword or self._edit.text() or "").strip()
+        if self._is_archive():
+            return f"過去ログ: {kw[:10]}" if kw else "過去ログ"
         return f"検索: {kw[:12]}" if kw else "板内検索"
 
     def save_state(self) -> dict:
@@ -14628,8 +14761,9 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         except (TypeError, ValueError):
             i = 0
         self._src.blockSignals(True)
-        self._src.setCurrentIndex(1 if i == 1 else 0)
+        self._src.setCurrentIndex(i if 0 <= i < self._src.count() else 0)
         self._src.blockSignals(False)
+        self._label_source()
         self._edit.setText(str(st.get("keyword", "") or ""))
 
     def focus_input(self):
@@ -14640,7 +14774,8 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
 
     def run_search(self):
         kw = self._edit.text().strip()
-        if not self._board or not kw or self._inflight:
+        _archive = self._is_archive()       # 過去ログは語が空でも出せる（新しい順の一覧）
+        if not self._board or (not kw and not _archive) or self._inflight:
             return
         self._inflight = True
         self._keyword  = kw
@@ -14651,17 +14786,19 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
 
         def _work():
             try:
-                r = (_fetcher.search_cache(kw, _board) if _use_cache
+                r = (_aimg.search_archive(_fetcher, _board, kw) if _archive
+                     else _fetcher.search_cache(kw, _board) if _use_cache
                      else _fetcher.search_board(_board, kw))
             except Exception as e:                   # 想定外でもUIを固めない
                 from futaba2b_models import SearchResult as _SR
                 r = _SR(keyword=kw, board_url=_board.base_url,
-                        source=("cache" if _use_cache else "futaba"),
+                        source=("aimg_archive" if _archive else
+                                "cache" if _use_cache else "futaba"),
                         error=f"検索に失敗しました: {e}")
             # スレの見出しに「IDスレ」の印を出すため、板の mode=json を1回引く。
             # 検索はレス単位で返るので、返信レスだけ当たったスレはメール欄が
             # 分からない。取れなくても検索結果は出す（印が出ないだけ）。
-            if r.hits and not r.error:
+            if r.hits and not r.error and not _archive:
                 try:
                     _ji = _fetcher.fetch_catalog_json(_board)
                     if _ji:
@@ -14686,6 +14823,8 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
             _cut = "（多すぎるため打ち切り）" if result.capped else ""
             self._lbl.setText(f"{result.count}件 / {result.thread_count}スレ"
                               f"　{result.scanned}スレを走査{_cut}")
+        elif result.source == "aimg_archive":
+            self._lbl.setText(f"過去ログ {result.count}スレ（全{result.scanned:,}スレ）")
         else:
             _cut = ("（途中で打ち切られています）"
                     if result.source != "aimg" and result.stale_minutes() >= 10 else "")

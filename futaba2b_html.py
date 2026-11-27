@@ -3846,17 +3846,23 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
     _ng_th,  _ng_hits  = _cnt(_hide_ng)
     _del_th, _del_hits = _cnt(_hide_del)
 
-    head = [f'<div class="sr-title">「<span class="kw">{kw_esc}</span>」の検索結果']
+    # あいもげの過去ログ（スレ単位・新しく過去ログへ入った順。語が空なら一覧）
+    is_arch = (getattr(result, "source", "futaba") == "aimg_archive")
+    if is_arch and not kw:
+        head = ['<div class="sr-title">過去ログ（新しい順）']
+    else:
+        head = [f'<div class="sr-title">「<span class="kw">{kw_esc}</span>」の検索結果']
     if board_label:
         head.append(f' <span class="sr-th-cnt">─ {_html.escape(board_label)}</span>')
     head.append('</div>')
 
     is_cache = (getattr(result, "source", "futaba") == "cache")
     # あいもげの板は、あいもげの検索（新しい順・途中で打ち切る作りではない）
-    is_aimg = (getattr(result, "source", "futaba") == "aimg")
+    is_aimg = (getattr(result, "source", "futaba") in ("aimg", "aimg_archive"))
     head.append('<div class="sr-range">'
                 + ('検索先: 手元のキャッシュ（開いたことのあるスレ）'
-                   if is_cache else '検索先: あいもげの検索'
+                   if is_cache else '検索先: あいもげの過去ログ（スレ本文）'
+                   if is_arch else '検索先: あいもげの検索'
                    if is_aimg else '検索先: ふたばの検索モード')
                 + '</div>')
 
@@ -3872,8 +3878,12 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
                  else f'　走査できた範囲: {_html.escape(_t_lo)} 〜 '
                       f'{_html.escape(_t_hi)}'
                       f'（No.{result.first_no} 〜 No.{result.last_no}）')
-        head.append(f'<div class="sr-range">{result.count}件 / '
-                    f'{result.thread_count}スレ{_scan}</div>')
+        if is_arch:
+            head.append(f'<div class="sr-range">全{result.scanned:,}スレのうち、'
+                        f'新しい{result.count}スレ</div>')
+        else:
+            head.append(f'<div class="sr-range">{result.count}件 / '
+                        f'{result.thread_count}スレ{_scan}</div>')
         if _ng_th:
             head.append(f'<div class="sr-range">NGにしたスレ {_ng_th}スレ'
                         f'（{_ng_hits}件）は出していません</div>')
@@ -3911,7 +3921,9 @@ def search_to_html(result, user_css: str = "", board_label: str = "",
     body = [f'<div class="sr-head">{"".join(head)}{"".join(notes)}</div>']
     if not hits:
         if not err:
-            body.append('<div class="sr-empty">該当するレスはありませんでした。</div>')
+            body.append('<div class="sr-empty">該当する過去ログはありませんでした。</div>'
+                        if is_arch else
+                        '<div class="sr-empty">該当するレスはありませんでした。</div>')
         return _sr_page("".join(body), user_css)
 
     # スレごとにまとめる（最初にヒットした順＝古い順）。出さない組は外す。
