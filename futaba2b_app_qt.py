@@ -18,8 +18,12 @@ def aimg_external_url(url: str) -> str:
         if _ag.is_aimg_url(url):
             if "/res/" in url:
                 return _ag.web_thread_url(url)
-            if url.endswith("/futaba.htm") or url.endswith("/"):
-                return f"{_ag.SITE}/b/{_ag.slug_of(url)}"
+            _sl = _ag.slug_of(url)
+            if _sl == _ag.MIX_SLUG:
+                return f"{_ag.SITE}/mix/"        # 総合（全板）はサイトでは /mix/
+            if _sl:
+                # 板・カタログ（futaba.htm・futaba.php?mode=cat など 2BP の中の形）→ サイトの板
+                return f"{_ag.SITE}/b/{_sl}"
     except Exception:
         pass
     return url
@@ -156,7 +160,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.583"
+APP_VER = "0.9.584"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で

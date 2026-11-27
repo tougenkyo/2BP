@@ -4,7 +4,7 @@ v0.6.011
 """
 from __future__ import annotations
 import sys, os, re, threading, types, webbrowser
-from futaba2b_app_qt import _open_url
+from futaba2b_app_qt import _open_url, aimg_external_url
 from pathlib import Path
 
 from PySide6.QtCore    import Qt, QUrl, QTimer, QObject, Signal, Slot, QSize, QRect, QPoint, QEvent
@@ -1006,7 +1006,7 @@ class MainWindow(QMainWindow):
 
     def _on_board_selected(self, board: BoardInfo):
         self._current_board = board
-        self._url_bar.setText(board.url)
+        self._url_bar.setText(aimg_external_url(board.url))
         self._st_log.setText(
             f"板を開いています: {self._board_display_name(board.name, board.url)}")
         self._show_board_catalog(board)
@@ -3872,10 +3872,12 @@ class MainWindow(QMainWindow):
         if not inner:
             return
         w = inner.currentWidget()
+        # あいもげは 2BP の中だけの形（…/res/No.htm）ではなく、サイトで開ける URL を出す
+        # （コピーしてブラウザで開くとエラーになっていた。打ち込んで開くのはどちらの形でも開ける）
         if isinstance(w, ThreadView) and w._thread:
-            self._url_bar.setText(w._thread.url or "")
+            self._url_bar.setText(aimg_external_url(w._thread.url or ""))
         elif isinstance(w, CatalogView) and inner._board:
-            self._url_bar.setText(inner._board.catalog_url)
+            self._url_bar.setText(aimg_external_url(inner._board.catalog_url))
         else:
             self._url_bar.clear()
 
@@ -5966,6 +5968,10 @@ class MainWindow(QMainWindow):
         import futaba2b_aimg as _aimg
         if _aimg.parse_web_thread_url(url)[1] or (_aimg.is_aimg_url(url) and "/res/" in url):
             self._open_thread_url(url)          # あいもげのスレ
+            return
+        if re.match(r"https?://(?:www\.)?nijiurachan\.net/mix/?(?:$|[?#])", url):
+            # サイトの総合（全板）のページ → 2BP の総合
+            self._on_board_selected(BoardInfo(name=_aimg.MIX_NAME, url=_aimg.board_url(_aimg.MIX_SLUG)))
             return
         _am = re.match(r"https?://(?:www\.)?nijiurachan\.net/b/([A-Za-z0-9_-]+)/?(?:$|[?#]|futaba\.htm)", url)
         if _am:
