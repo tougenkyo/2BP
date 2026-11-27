@@ -786,6 +786,11 @@ class MainWindow(QMainWindow):
         sm.addAction(self._act_aimg_revoke)
         sm.addAction(QAction("あいもげの告知を読む…", self,
                              triggered=lambda: self._open_aimg_announcements()))
+        # あいもげの支援バナー（既定で出す。チェックで隠す）
+        self._act_aimg_banner = QAction("あいもげの支援バナーを隠す", self, checkable=True)
+        self._act_aimg_banner.setChecked(bool(getattr(self._settings, "aimg_banner_hidden", False)))
+        self._act_aimg_banner.toggled.connect(self._toggle_aimg_banner)
+        sm.addAction(self._act_aimg_banner)
         sm.aboutToShow.connect(self._update_aimg_menu)
 
         hm = mb.addMenu("ヘルプ(&H)")
@@ -1214,6 +1219,39 @@ class MainWindow(QMainWindow):
         dlg.setModal(False)
         self._aimg_ann_dlg = dlg
         dlg.show()
+
+    def _toggle_aimg_banner(self, hidden: bool):
+        """あいもげの支援バナーを隠す／出す。開いているあいもげのカタログを描き直す
+        （出す時、まだ取っていない板は裏で1枚取ってから描き直す）"""
+        import futaba2b_aimg as _aimg
+        self._settings.aimg_banner_hidden = bool(hidden)
+        self._settings.save()
+        for i in range(self._outer_tabs.count()):
+            w = self._outer_tabs.widget(i)
+            if not isinstance(w, BoardPane) or not _aimg.is_aimg_board(w._board):
+                continue
+            cv = self._pane_catalog_view(w)
+            if cv is None:
+                continue
+            slug = _aimg.slug_of(w._board.base_url)
+            if hidden or _aimg.banner_for(slug):
+                try:
+                    cv._re_render()
+                except RuntimeError:
+                    pass
+                continue
+
+            def _run(sl=slug, view=cv):
+                _aimg.fetch_banner(self._fetcher.session, sl)
+
+                def _redraw():
+                    try:
+                        if not getattr(self._settings, "aimg_banner_hidden", False):
+                            view._re_render()
+                    except RuntimeError:
+                        pass            # タブはもう閉じられた
+                self._main_thread_call.emit(_redraw)
+            threading.Thread(target=_run, daemon=True).start()
 
     def _show_aimg_notice(self, text: str):
         """あいもげからの本人への知らせ。下の欄に残し、閉じるまで出しておく（止めない窓）"""

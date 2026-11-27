@@ -853,6 +853,7 @@ class AppSettings:
         self.image_save_btn_wrap: int = 3    # フォルダボタンの折り返し列数
         self.image_save_label_len: int = 0   # ボタンラベルの最大文字数（0=全表示）
         self.img_bulk_close_on_save: bool = True  # 画像モード一括保存: 保存したら選択モードを閉じる
+        self.aimg_banner_hidden: bool = False     # あいもげの支援バナーを隠す（既定は出す）
         self.extract_popup: bool = True  # 抽出: ON=右上パネルにポップアップ表示 / OFF=スレ内を絞り込み
         self.show_post_heatmap: bool = False  # レス内右下に書き込み時間分布ヒートマップを表示
         self.sort_by_sodane: bool = False  # 返信/画像モードをそうだね数の多い順に並べる
@@ -1414,6 +1415,7 @@ class AppSettings:
             self.image_save_btn_wrap = int(raw.get("image_save_btn_wrap", 3))
             self.image_save_label_len = int(raw.get("image_save_label_len", 0))
             self.img_bulk_close_on_save = raw.get("img_bulk_close_on_save", True)
+            self.aimg_banner_hidden = bool(raw.get("aimg_banner_hidden", False))
             # 旧キー extract_in_thread(v0.9.212のみ) からの引き継ぎ: in_thread=True → popup=False
             self.extract_popup = raw.get(
                 "extract_popup", not raw.get("extract_in_thread", False))
@@ -1662,6 +1664,7 @@ class AppSettings:
                         "image_save_btn_wrap":  self.image_save_btn_wrap,
                         "image_save_label_len": self.image_save_label_len,
                         "img_bulk_close_on_save": self.img_bulk_close_on_save,
+                        "aimg_banner_hidden": self.aimg_banner_hidden,
                         "extract_popup":        self.extract_popup,
                         "show_post_heatmap":    self.show_post_heatmap,
                         "sort_by_sodane":       self.sort_by_sodane,

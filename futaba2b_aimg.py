@@ -947,6 +947,118 @@ def check_announcements(session, force: bool = False, now: Optional[float] = Non
         print(f"[AIMG] 告知を確かめられません: {e}")
 
 
+# ── 支援バナー（ads.nijiurachan.net）─────────────────────────────────────
+# 運営のお願い（2026-11-18 の告知）とサイトの作りに合わせる:
+#   ・枠は default。R18 の板（allowR18ThreadCreation）は category=r18、ほかは safe
+#   ・取った時に表示1回と数えられるので、出さないバナーを取らない（カタログを取った時に1枚）
+#   ・画像は https だけ・Referer を送らない。リンク先は nijiurachan.net（とその下）だけ
+ADS = "https://ads.nijiurachan.net"
+_banner_lock = threading.Lock()
+_banners: dict = {}           # 板 → (取った時刻, バナー or None)
+
+
+def banner_category(slug: str) -> str:
+    """その板の支援バナーの種類（R18 の板は r18。総合や分からない板は safe）"""
+    if slug == MIX_SLUG:
+        return "safe"
+    try:
+        data = json.loads(BOARDS_FILE.read_text(encoding="utf-8"))
+        for b in data.get("boards") or []:
+            if b.get("slug") == slug:
+                return "r18" if b.get("allowR18ThreadCreation") else "safe"
+    except Exception:
+        pass
+    return "safe"
+
+
+def _banner_click_ok(u) -> str:
+    try:
+        p = urllib.parse.urlsplit(str(u or "").strip())
+    except ValueError:
+        return ""
+    host = (p.hostname or "").lower()
+    if p.scheme == "https" and not p.port and (host == "nijiurachan.net" or host.endswith(".nijiurachan.net")):
+        return p.geturl()
+    return ""
+
+
+def _banner_image_ok(u) -> str:
+    try:
+        p = urllib.parse.urlsplit(str(u or "").strip())
+    except ValueError:
+        return ""
+    if p.scheme == "https" and p.hostname and not p.username and not p.password:
+        return p.geturl()
+    return ""
+
+
+def parse_banner(d, category: str) -> Optional[dict]:
+    """/ads/serve の応答 → 出すバナー1枚（サイトと同じ確かめ方。合わなければ None）"""
+    allowed = {"safe": ("safe",), "r18": ("safe", "r18")}.get(category, ("safe",))
+    if not isinstance(d, dict) or d.get("category") != category or not isinstance(d.get("ads"), list):
+        return None
+    out = []
+    for a in d["ads"]:
+        if not isinstance(a, dict) or a.get("category") not in allowed:
+            return None
+        if a.get("kind") not in ("regular", "house", "placeholder") or not isinstance(a.get("image_url"), str):
+            return None
+        w, h = a.get("image_width"), a.get("image_height")
+        for v in (w, h):
+            if v is not None and (not isinstance(v, int) or isinstance(v, bool) or not 0 < v <= 4096):
+                return None
+        img = _banner_image_ok(a.get("image_url"))
+        if not img:
+            return None
+        out.append({"id": str(a.get("id") or ""), "image_url": img, "image_width": w, "image_height": h,
+                    "image_alt": a.get("image_alt") if isinstance(a.get("image_alt"), str) else "",
+                    "title": a.get("title") if isinstance(a.get("title"), str) else "",
+                    "click_url": _banner_click_ok(a.get("click_url")) if a.get("click_url") else ""})
+    return out[0] if out else None
+
+
+def fetch_banner(session, slug: str) -> None:
+    """その板の支援バナーを1枚取って控える（無ければ None を控える）。カタログを取った時に呼ぶ"""
+    cat = banner_category(slug)
+    ban = None
+    try:
+        r = session.get(f"{ADS}/ads/serve", params={"slot": "default", "category": cat, "n": "1"},
+                        headers={"Accept": "application/json", "Referer": None, "Origin": None,
+                                 "Upgrade-Insecure-Requests": None}, timeout=10)
+        if r.status_code == 200:
+            ban = parse_banner(r.json(), cat)
+    except Exception as e:
+        print(f"[AIMG] 支援バナーを取れません: {e}")
+    with _banner_lock:
+        _banners[slug] = (time.time(), ban)
+
+
+def banner_for(slug: str) -> Optional[dict]:
+    """控えてある支援バナー（無ければ None）"""
+    with _banner_lock:
+        v = _banners.get(slug)
+    return dict(v[1]) if v and v[1] else None
+
+
+def banner_html(ban: Optional[dict]) -> str:
+    """カタログの頭に出す支援バナーの HTML（無ければ空）"""
+    if not ban or not ban.get("image_url"):
+        return ""
+    w = ban.get("image_width") or 468
+    h = ban.get("image_height") or 60
+    alt = _html.escape(ban.get("image_alt") or ban.get("title") or "支援バナー")
+    img = (f'<img src="{_html.escape(ban["image_url"])}" alt="{alt}" referrerpolicy="no-referrer" '
+           f'style="max-width:min({int(w)}px,100%);max-height:120px;width:auto;height:auto;'
+           f'aspect-ratio:{int(w)}/{int(h)};vertical-align:middle;">')
+    cu = ban.get("click_url") or ""
+    if cu:
+        js = cu.replace("\\", "\\\\").replace("'", "\\'")
+        img = (f'<a href="{_html.escape(cu)}" title="{alt}" '
+               f'onclick="if(window.bridge)bridge.openUrl(\'{_html.escape(js)}\');return false;">{img}</a>')
+    return ('<div class="aimg-banner" style="text-align:center;margin:4px 0 6px;">' + img +
+            '<div style="font-size:8pt;opacity:.55;">支援バナー</div></div>')
+
+
 # ── 本人への知らせ（検閲で書き込みが消された）─────────────────────────────
 notice_hook = None            # MainWindow が入れる: 文字を受け取って画面に出す（どのスレッドからでも呼ばれる）
 _notice_lock = threading.Lock()
@@ -1058,6 +1170,13 @@ def fetch_catalog(fetcher, board, sort: int = 0):
     if announce_hook:
         # あいもげの告知（10分に1回まで。カタログの表示は待たせない）
         threading.Thread(target=check_announcements, args=(fetcher.session,), daemon=True).start()
+    if not getattr(getattr(fetcher, "_settings", None), "aimg_banner_hidden", True):
+        # 支援バナー（取った1枚を、このカタログを描く間ずっと出す。隠す設定なら取らない）。
+        # カタログを並べる間に裏で取り、終わった所で少しだけ待つ（遅ければ次の描き直しで出る）
+        _bt = threading.Thread(target=fetch_banner, args=(fetcher.session, slug), daemon=True)
+        _bt.start()
+    else:
+        _bt = None
     now = _server_now(r)
     entries = []
     pairs = {}                  # 板 → [(No, UUID)]
@@ -1103,6 +1222,8 @@ def fetch_catalog(fetcher, board, sort: int = 0):
         entries.reverse()
     for rs, pl in pairs.items():
         remember_ids(rs, pl)
+    if _bt is not None:
+        _bt.join(3.0)
     board.current_saved = len(entries)
     return entries
 

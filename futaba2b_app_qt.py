@@ -156,7 +156,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.574"
+APP_VER = "0.9.575"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -14478,6 +14478,15 @@ class CatalogView(_MouseGestureMixin, QWidget):
                             text_right=_text_right,
                             self_post_section=(_hist_render and
                                 getattr(self._settings, "history_self_mode", 0) == 1))
+        # あいもげの支援バナー（既定で出す。設定 →「あいもげの支援バナーを隠す」で消せる）。
+        # body の頭に入れるので、中身だけ入れ替える描き直しでも消えない
+        if (not _hist_render and self._board is not None and _aimg.is_aimg_board(self._board)
+                and not getattr(self._settings, "aimg_banner_hidden", False)):
+            _ban = _aimg.banner_html(_aimg.banner_for(_aimg.slug_of(self._board.base_url)))
+            _bs0 = _cat_html.find('<body')
+            _bj0 = _cat_html.find('>', _bs0) if _bs0 >= 0 else -1
+            if _ban and _bj0 > 0:
+                _cat_html = _cat_html[:_bj0 + 1] + _ban + _cat_html[_bj0 + 1:]
         # マージ再描画（_re_render_light 経由）はフルリロードせず body のみ入替える。
         # 通常描画（カタログ取得・ソート・検索等）はフルロードだが、読み込む
         # HTMLに位置合わせを仕込んで、更新前に見ていた位置へ戻す。
