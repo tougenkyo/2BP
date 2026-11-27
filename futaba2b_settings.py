@@ -853,7 +853,7 @@ class AppSettings:
         self.image_save_btn_wrap: int = 3    # フォルダボタンの折り返し列数
         self.image_save_label_len: int = 0   # ボタンラベルの最大文字数（0=全表示）
         self.img_bulk_close_on_save: bool = True  # 画像モード一括保存: 保存したら選択モードを閉じる
-        self.aimg_banner_hidden: bool = False     # あいもげの支援バナーを隠す（既定は出す）
+        self.aimg_banner_hidden: bool = False     # あいもげのカタログの支援バナーを隠す（既定は出す。スレの中のバナーとは別）
         self.aimg_banner_bottom: bool = False     # あいもげの支援バナーをカタログの下に出す（既定は上）
         self.aimg_thread_banner_hidden: bool = False  # あいもげのスレの中の支援バナーを隠す（既定は出す。カタログとは別）
         self.extract_popup: bool = True  # 抽出: ON=右上パネルにポップアップ表示 / OFF=スレ内を絞り込み

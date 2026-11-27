@@ -786,16 +786,13 @@ class MainWindow(QMainWindow):
         sm.addAction(self._act_aimg_revoke)
         sm.addAction(QAction("あいもげの告知を読む…", self,
                              triggered=lambda: self._open_aimg_announcements()))
-        # あいもげの支援バナー（既定で出す。チェックで隠す）
-        self._act_aimg_banner = QAction("あいもげの支援バナーを隠す", self, checkable=True)
+        # あいもげの支援バナー（既定で出す。チェックで隠す）。並びは
+        # カタログの隠す → スレの隠す → 下に出す（カタログ）
+        self._act_aimg_banner = QAction("あいもげのカタログの支援バナーを隠す", self, checkable=True)
         self._act_aimg_banner.setChecked(bool(getattr(self._settings, "aimg_banner_hidden", False)))
+        self._act_aimg_banner.setToolTip("カタログに出す支援バナーです（スレの中のバナーとは別に切り替えます）")
         self._act_aimg_banner.toggled.connect(self._toggle_aimg_banner)
         sm.addAction(self._act_aimg_banner)
-        self._act_aimg_banner_bottom = QAction("あいもげの支援バナーを下に出す", self, checkable=True)
-        self._act_aimg_banner_bottom.setChecked(bool(getattr(self._settings, "aimg_banner_bottom", False)))
-        self._act_aimg_banner_bottom.setToolTip("チェックするとカタログの一番下に、外すと一番上に出します")
-        self._act_aimg_banner_bottom.toggled.connect(self._toggle_aimg_banner_bottom)
-        sm.addAction(self._act_aimg_banner_bottom)
         # スレの中の支援バナー（カタログとは別に。既定で出す。チェックで隠す）
         self._act_aimg_thread_banner = QAction("あいもげのスレの支援バナーを隠す", self, checkable=True)
         self._act_aimg_thread_banner.setChecked(
@@ -803,6 +800,11 @@ class MainWindow(QMainWindow):
         self._act_aimg_thread_banner.setToolTip("スレの一番上に出す支援バナーです（カタログのバナーとは別に切り替えます）")
         self._act_aimg_thread_banner.toggled.connect(self._toggle_aimg_thread_banner)
         sm.addAction(self._act_aimg_thread_banner)
+        self._act_aimg_banner_bottom = QAction("あいもげの支援バナーを下に出す", self, checkable=True)
+        self._act_aimg_banner_bottom.setChecked(bool(getattr(self._settings, "aimg_banner_bottom", False)))
+        self._act_aimg_banner_bottom.setToolTip("チェックするとカタログの一番下に、外すと一番上に出します")
+        self._act_aimg_banner_bottom.toggled.connect(self._toggle_aimg_banner_bottom)
+        sm.addAction(self._act_aimg_banner_bottom)
         sm.aboutToShow.connect(self._update_aimg_menu)
 
         hm = mb.addMenu("ヘルプ(&H)")

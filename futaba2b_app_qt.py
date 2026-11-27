@@ -160,7 +160,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.585"
+APP_VER = "0.9.586"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -14846,7 +14846,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
                             text_right=_text_right,
                             self_post_section=(_hist_render and
                                 getattr(self._settings, "history_self_mode", 0) == 1))
-        # あいもげの支援バナー（既定で出す。設定 →「あいもげの支援バナーを隠す」で消せる）。
+        # あいもげの支援バナー（既定で出す。設定 →「あいもげのカタログの支援バナーを隠す」で消せる）。
         # body の頭（設定「下に出す」なら body の終わり）に入れるので、
         # 中身だけ入れ替える描き直しでも消えない
         if (not _hist_render and self._board is not None and _aimg.is_aimg_board(self._board)
