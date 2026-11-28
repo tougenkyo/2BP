@@ -6868,6 +6868,11 @@ class AppSettingsDialog(QDialog):
             "取った動画は控えに入るので、再生する時は取り直しません。webm は前から1コマ目を出しています。\n"
             "既定は切です（動画を取るので通信が増えます）")
         _ulvl.addWidget(self._ul_video_thumb)
+        _ulv_warn = QLabel("※ サムネを作るために、動画をダウンロードしてから作ります"
+                           "（1本ずつ・20MB まで。そのぶん通信が増えます）")
+        _ulv_warn.setWordWrap(True)
+        _ulv_warn.setStyleSheet("color: #cc1105;")
+        _ulvl.addWidget(_ulv_warn)
 
         nb.addTab(w7, "うｐろだ")
 
