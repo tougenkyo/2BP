@@ -6241,7 +6241,33 @@ class MainWindow(QMainWindow):
                 if act.isChecked() != bool(d.get(key)):
                     act.setChecked(bool(d.get(key)))
 
+        def _all_slugs():
+            sl = list(_aimg.mix_slugs())
+            if "test" not in sl:
+                sl.append("test")
+            return sl
+
+        def _ai_all():
+            """総合の「あいもげ」タブに出す値: どこかの板で出していればチェック"""
+            flags = [(get_board_settings(_aimg.base_url(x)).aimg_show_tags,
+                      get_board_settings(_aimg.base_url(x)).aimg_show_ai_title,
+                      get_board_settings(_aimg.base_url(x)).aimg_show_ai_summary) for x in _all_slugs()]
+            return tuple(any(f[i] for f in flags) for i in range(3)) if flags else (True, True, True)
+
+        def _apply_ai_all(vals):
+            """総合で変えた → あいもげの全部の板に当て、変わった板の開いているスレを読み直す"""
+            for x in _all_slugs():
+                b = BoardInfo(name=_aimg.board_name(x), url=_aimg.board_url(x))
+                bsx = get_board_settings(b.base_url)
+                old = (bsx.aimg_show_tags, bsx.aimg_show_ai_title, bsx.aimg_show_ai_summary)
+                if old == tuple(vals):
+                    continue
+                bsx.aimg_show_tags, bsx.aimg_show_ai_title, bsx.aimg_show_ai_summary = vals
+                bsx.save()
+                self._reload_aimg_threads_of(b)
+
         return {"slug": "aimg" if is_mix else slug, "is_mix": is_mix,
+                "ai_all": _ai_all() if is_mix else None, "apply_ai_all": _apply_ai_all,
                 "banner_hidden": bool(getattr(s, "aimg_banner_hidden", False)),
                 "thread_banner_hidden": bool(getattr(s, "aimg_thread_banner_hidden", False)),
                 "banner_bottom": bool(getattr(s, "aimg_banner_bottom", False)),

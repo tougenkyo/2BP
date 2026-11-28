@@ -8462,7 +8462,8 @@ class BoardSettingsDialog(QDialog):
         """あいもげのタブ: スレ本文の下に出す物（この板）・支援バナー（あいもげ共通）・許可と告知"""
         a = self._aimg
         w = QWidget(); f = QVBoxLayout(w)
-        g_ai = QGroupBox("スレの本文の下に出す物（この板）"); f.addWidget(g_ai)
+        g_ai = QGroupBox("スレの本文の下に出す物（あいもげの全部の板）" if a.get("is_mix")
+                         else "スレの本文の下に出す物（この板）"); f.addWidget(g_ai)
         al = QVBoxLayout(g_ai)
         self._aimg_show_tags = QCheckBox("【タグ】（スレに付いたタグ）")
         self._aimg_show_ai_title = QCheckBox("【AIのタイトル】")
@@ -8474,10 +8475,10 @@ class BoardSettingsDialog(QDialog):
         _n.setWordWrap(True); _n.setStyleSheet("color: gray; font-size: 8pt;")
         al.addWidget(_n)
         if a.get("is_mix"):
-            for c in (self._aimg_show_tags, self._aimg_show_ai_title, self._aimg_show_ai_summary):
-                c.setEnabled(False)
-            _m = QLabel("総合（全板）の中のスレは、そのスレの板の設定に従います。\n"
-                        "変える時は、そのスレのタブを選んでから板設定を開いてください（そのスレの板の設定が開きます）")
+            # 総合の中のスレは色々な板のスレなので、ここで変えた時はあいもげの全部の板に当てる
+            # （v0.9.590 までは押せず、総合から開くと変えられなかった）
+            _m = QLabel("総合（全板）で変えると、あいもげの全部の板に当てます。\n"
+                        "板ごとに変えたい時は、その板（またはその板のスレのタブ）で板設定を開いてください")
             _m.setWordWrap(True)
             _m.setStyleSheet("color: gray; font-size: 8pt;")
             al.addWidget(_m)
@@ -8530,9 +8531,15 @@ class BoardSettingsDialog(QDialog):
         # あいもげ
         if self._aimg is not None:
             a = self._aimg
-            self._aimg_show_tags.setChecked(bool(getattr(bs, "aimg_show_tags", True)))
-            self._aimg_show_ai_title.setChecked(bool(getattr(bs, "aimg_show_ai_title", True)))
-            self._aimg_show_ai_summary.setChecked(bool(getattr(bs, "aimg_show_ai_summary", True)))
+            if a.get("is_mix") and a.get("ai_all"):
+                _t, _ti, _s = a["ai_all"]          # 総合: どこかの板で出していればチェック
+            else:
+                _t = getattr(bs, "aimg_show_tags", True)
+                _ti = getattr(bs, "aimg_show_ai_title", True)
+                _s = getattr(bs, "aimg_show_ai_summary", True)
+            self._aimg_show_tags.setChecked(bool(_t))
+            self._aimg_show_ai_title.setChecked(bool(_ti))
+            self._aimg_show_ai_summary.setChecked(bool(_s))
             self._aimg_banner_hidden.setChecked(bool(a.get("banner_hidden")))
             self._aimg_thread_banner_hidden.setChecked(bool(a.get("thread_banner_hidden")))
             self._aimg_banner_bottom.setChecked(bool(a.get("banner_bottom")))
@@ -8633,12 +8640,15 @@ class BoardSettingsDialog(QDialog):
         # 自動登録
         bs.auto_add_to_ar            = self._bd_auto_add_ar.isChecked()
         bs.auto_add_catalog_to_ar    = self._bd_auto_add_catalog_ar.isChecked()
-        # あいもげ（タグ・AI はこの板。総合では触らない）
+        # あいもげ（タグ・AI はこの板。総合ではあいもげの全部の板に当てる）
+        _ai_all = None
         if self._aimg is not None:
-            if not self._aimg.get("is_mix"):
-                bs.aimg_show_tags       = self._aimg_show_tags.isChecked()
-                bs.aimg_show_ai_title   = self._aimg_show_ai_title.isChecked()
-                bs.aimg_show_ai_summary = self._aimg_show_ai_summary.isChecked()
+            _vals = (self._aimg_show_tags.isChecked(), self._aimg_show_ai_title.isChecked(),
+                     self._aimg_show_ai_summary.isChecked())
+            if self._aimg.get("is_mix"):
+                _ai_all = _vals
+            else:
+                bs.aimg_show_tags, bs.aimg_show_ai_title, bs.aimg_show_ai_summary = _vals
 
         bs.save()
         if self._aimg is not None and self._aimg.get("apply_banners"):
@@ -8647,6 +8657,8 @@ class BoardSettingsDialog(QDialog):
                 "banner_hidden": self._aimg_banner_hidden.isChecked(),
                 "thread_banner_hidden": self._aimg_thread_banner_hidden.isChecked(),
                 "banner_bottom": self._aimg_banner_bottom.isChecked()})
+        if _ai_all is not None and self._aimg.get("apply_ai_all"):
+            self._aimg["apply_ai_all"](_ai_all)
         if self._on_apply: self._on_apply(bs)
         self.accept()
 
