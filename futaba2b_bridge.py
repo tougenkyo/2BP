@@ -186,8 +186,8 @@ class ThreadBridge(QObject):
 
     @Slot(str)
     def aiSummary(self, act: str):
-        """JS: AI要約の欄のリンク（更新・隠す・もう一度・閉じる）"""
-        if act in ("update", "hide", "retry", "close"):
+        """JS: AI要約の欄のリンク（更新・AIに聞く・隠す・もう一度・閉じる）"""
+        if act in ("update", "ask", "hide", "retry", "close"):
             self.ai_summary_requested.emit(act)
 
     @Slot(str)

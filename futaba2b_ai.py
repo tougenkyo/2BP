@@ -328,9 +328,14 @@ def build_unread_prompt(thread, board_name: str = "", skip=None):
 
 
 # ── スレへの質問 ──────────────────────────────────────────────────────────
-def qa_system(thread, board_name: str = "", skip=None) -> str:
-    """スレへの質問に答える時の指示（スレの全部のレスを付ける）"""
+def qa_system(thread, board_name: str = "", skip=None, summary: str = "") -> str:
+    """スレへの質問に答える時の指示（スレの全部のレスを付ける）。
+    summary（スレの中に出している AI要約）があれば、利用者が「要約の3つ目」などと聞けるよう一緒に付ける"""
     lines, n, _f, _l = res_lines(getattr(thread, "res_list", None) or [], skip)
+    sm = ""
+    if (summary or "").strip():
+        sm = ("\n# 利用者が見ているこのスレの要約（参考。番号はスレの [番号] と同じ。"
+              "「要約の○つ目」などと聞かれたらこれを指す）\n" + summary.strip() + "\n")
     return (
         "あなたは日本の画像掲示板「ふたば☆ちゃんねる」のスレッドについて、利用者の質問に答えるアシスタントです。\n"
         "\n"
@@ -341,6 +346,7 @@ def qa_system(thread, board_name: str = "", skip=None) -> str:
         "- ネットスラングや略称の意味を聞かれたら、一般的な意味も短く説明してよい\n"
         "- 下品な表現は穏やかな言い方にする。個人を特定できる情報は書かない\n"
         "- 前置きや締めの挨拶は書かない\n"
+        + sm +
         "\n" + thread_header(thread, board_name, n) + "\n\n# スレッド本文\n" + "\n\n".join(lines)
     )
 
@@ -750,8 +756,53 @@ def _link(act: str, label: str) -> str:
     return _LINK.replace("{act}", act).replace("{label}", label)
 
 
-def block_html(state: dict) -> str:
-    """スレに差し込む要約の欄。state: {"phase": "done|busy|error", ...}"""
+def idx_map(thread) -> dict:
+    """スレ内の通し番号 → 記事番号"""
+    out = {}
+    for pos, r in enumerate(getattr(thread, "res_list", None) or []):
+        try:
+            out[_idx(r, pos)] = int(r.no)
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return out
+
+
+# 「- 117〜152：」の頭の範囲と、文中の [12]
+_RANGE_RE = re.compile(r"^(\s*(?:[-・*]\s*)?)(\d{1,4})(\s*[〜~～－\-]\s*)(\d{1,4})(?=\s*[：:])")
+_REF_RE = re.compile(r"\[(\d{1,4})\]")
+
+
+def _num_link(s: str, imap: dict, page: bool) -> str:
+    no = imap.get(int(s))
+    if no is None:
+        return s
+    if page:
+        # スレのページの中: 押すとそのレスへ（画像・引用モードなら返信モードにして移る）
+        return (f'<a href="#r{no}" class="ai-sum-r" style="color:inherit;text-decoration:underline" '
+                f'onclick="if(window._b)_b(\'jumpToRes\',Array.of({no}));return false;">{s}</a>')
+    return f'<a href="res:{no}">{s}</a>'      # 「AIに聞く」窓（QTextBrowser）
+
+
+def linkify(text: str, imap: Optional[dict], page: bool = False) -> str:
+    """AI の文をエスケープし、レス番号（「- 117〜152：」の範囲と [12]）をそのレスへのリンクにする"""
+    lines = _esc(text).split("\n")
+    if not imap:
+        return "<br>".join(lines)
+    out = []
+    for ln in lines:
+        ln = _REF_RE.sub(lambda m: ("[" + _num_link(m.group(1), imap, page) + "]"
+                                    if int(m.group(1)) in imap else m.group(0)), ln)
+        m = _RANGE_RE.match(ln)
+        if m:
+            ln = (m.group(1) + _num_link(m.group(2), imap, page) + m.group(3)
+                  + _num_link(m.group(4), imap, page) + ln[m.end():])
+        out.append(ln)
+    return "<br>".join(out)
+
+
+def block_html(state: dict, imap: Optional[dict] = None) -> str:
+    """スレに差し込む要約の欄。state: {"phase": "done|busy|error", ...}。
+    imap（通し番号 → 記事番号）があれば、要約の中のレス番号を押してそのレスへ移れるようにする"""
     ph = state.get("phase")
     # display:flow-root: 返信モードではスレ画が左に回り込む（float）ので、そのままだと画像より下の行が
     # 左端に戻ってしまう。欄を1つの塊にして、全部の行を画像の右にそろえる
@@ -763,7 +814,7 @@ def block_html(state: dict) -> str:
              f'<span class="ai-sum-t">{sec}</span>秒）</div>')
         part = state.get("partial") or ""
         if part:
-            h += '<div class="ai-sum-b">' + _esc(part).replace("\n", "<br>") + '</div>'
+            h += '<div class="ai-sum-b">' + linkify(part, imap, page=True) + '</div>'
         return h + '</div>'
     if ph == "error":
         prev = state.get("cache") or {}
@@ -772,7 +823,7 @@ def block_html(state: dict) -> str:
              + f'<div class="ai-sum-b" style="color:#c0504d">{_esc(state.get("error", ""))}</div>')
         if prev.get("summary"):
             h += ('<div class="ai-sum-b" style="margin-top:4px">'
-                  + _esc(prev["summary"]).replace("\n", "<br>") + '</div>')
+                  + linkify(prev["summary"], imap, page=True) + '</div>')
         return h + '</div>'
     c = state.get("cache") or {}
     if not c.get("summary"):
@@ -780,5 +831,5 @@ def block_html(state: dict) -> str:
     when = time.strftime("%m/%d %H:%M", time.localtime(int(c.get("t", 0) or 0)))
     rng = f"レス{int(c.get('first_idx', 0) or 0)}〜{int(c.get('last_idx', 0) or 0)}"
     return (base + f'<div class="ai-sum-h"><b>AI要約</b>（Gemini・{rng}・{when}時点）'
-            + _link("update", "［更新］") + _link("hide", "［隠す］") + '</div>'
-            + '<div class="ai-sum-b">' + _esc(c["summary"]).replace("\n", "<br>") + '</div></div>')
+            + _link("update", "［更新］") + _link("ask", "［AIに聞く］") + _link("hide", "［隠す］") + '</div>'
+            + '<div class="ai-sum-b">' + linkify(c["summary"], imap, page=True) + '</div></div>')

@@ -161,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.600"
+APP_VER = "0.9.601"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2471,20 +2471,11 @@ class _AiAskWindow(QDialog):
     def _idx_map(self) -> dict:
         v = self._view_ref()
         th = getattr(v, "_thread", None) if v is not None else None
-        out = {}
-        for pos, r in enumerate(getattr(th, "res_list", None) or []):
-            out[_ai._idx(r, pos)] = int(r.no)
-        return out
+        return _ai.idx_map(th) if th is not None else {}
 
     def _linkify(self, text: str) -> str:
-        mp = self._idx_map()
-        h = _ai._esc(text)
-
-        def _a(m):
-            n = int(m.group(1))
-            return (f'<a href="res:{mp[n]}">[{n}]</a>' if n in mp else m.group(0))
-        h = re.sub(r"\[(\d{1,4})\]", _a, h)
-        return h.replace("\n", "<br>")
+        # [12] と「- 117〜152：」の番号をリンクに（スレの中の要約と同じ決まり）
+        return _ai.linkify(text, self._idx_map(), page=False)
 
     def _render(self):
         parts = []
@@ -8158,7 +8149,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         st = self._ai_sum_st()
         if st.get("phase") == "done" and (st.get("cache") or {}).get("hidden"):
             return ""
-        return _ai.block_html(st)
+        return _ai.block_html(st, _ai.idx_map(self._thread) if self._thread else None)
 
     def _ai_summary_js(self, ensure: bool = False) -> str:
         """要約の欄をページに合わせる JS（ensure=True: 無い時だけ入れる・あれば触らない）"""
@@ -8252,7 +8243,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
     def _ai_qa_system(self):
         if not self._ai_sum_enabled() or not self._thread:
             return None
-        return _ai.qa_system(self._thread, self._ai_board_name(), self._ai_skip())
+        summary = (self._ai_sum_st().get("cache") or {}).get("summary", "")   # 要約も参考に付ける
+        return _ai.qa_system(self._thread, self._ai_board_name(), self._ai_skip(), summary)
 
     def ai_unread_summary(self):
         """未読（前に見た後に増えた）レスだけを要約して、「AIに聞く」窓に出す"""
@@ -8299,6 +8291,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
             return
         if act == "update":
             self.start_ai_summary(full=False)
+        elif act == "ask":
+            self.open_ai_ask()             # 要約の欄の［AIに聞く］
         elif act == "retry":
             self.start_ai_summary(full=bool(self._ai_sum_st().get("last_full", True)))
         elif act == "hide":
