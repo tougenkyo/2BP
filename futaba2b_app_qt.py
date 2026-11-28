@@ -124,6 +124,7 @@ from futaba2b_models   import (BoardInfo, BoardCategory, AutoRefreshEntry, Catal
                                board_display_name)
 from futaba2b_network  import FutabaFetcher
 import futaba2b_aimg as _aimg
+import futaba2b_ai as _ai
 from futaba2b_settings import AppSettings, NgFilter
 from futaba2b_html     import (thread_to_html, catalog_to_html, render_res, search_to_html,
                                THREAD_CSS, WEBCHANNEL_JS, QUOTE_IND_JS, is_ng_catalog_entry,
@@ -160,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.594"
+APP_VER = "0.9.595"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7088,6 +7089,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
     _aimg_done        = Signal(str, str, bool, bool)  # あいもげのアンケート・通報の結果（題, 文, 成功, 描き直す）
     _hz_ready        = Signal(object, int)  # (縮めた QImage, 世代) 画像のオンマウス拡大（BG→UI）
     _aimg_banner_ready = Signal(object)     # あいもげのスレの支援バナーを取り終えた（BG→UI。dict or None）
+    _ai_sum_ready     = Signal(object)      # AI要約が返ってきた（BG→UI。dict）
     status_info       = Signal(object)  # ステータスバー更新用
     _del_result       = Signal(bool, str)  # 削除結果
     thread_loaded         = Signal(int, int)   # (thread_no, new_count) 未読バッジ用
@@ -7356,6 +7358,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._bridge.img_hover_leave.connect(self._on_img_hover_leave)
         self._hz_ready.connect(self._show_img_hover)
         self._aimg_banner_ready.connect(self._on_aimg_banner_ready)
+        self._ai_sum_ready.connect(self._on_ai_sum_ready)
+        self._bridge.ai_summary_requested.connect(self._on_ai_sum_action)
         self._bridge.extract_text_requested.connect(self._on_extract_text)
         self._bridge.extract_clear_requested.connect(self._clear_extract_field)
         self._bridge.copy_text_requested.connect(self._on_copy_text)
@@ -7891,6 +7895,195 @@ class ThreadView(_MouseGestureMixin, QWidget):
         """設定を変えた・バナーが届いた → 今のページに反映する（読み込み中なら読み終わりで入る）"""
         if getattr(self, "_thread_page_live", False):
             _safe_run_js(self._view, self._aimg_banner_js())
+
+    # ── AI要約（Gemini。futaba2b_ai） ─────────────────────────────────────
+    # 既定は使わない（設定 ai_summary_enabled）。右クリックで頼んだ時だけ送る。
+    # 欄は返信モードではスレ本文の直後、画像・引用モードではページの一番上に出す:
+    # 丸ごとの読み込みは _load_html_via_tempfile で入れ（返信モードは thread_to_html の
+    # 目印 <!--aisum--> の所）、中身の入れ替え・読み終わりは _ai_summary_js(ensure) で入れる。
+
+    def _ai_sum_enabled(self) -> bool:
+        return bool(getattr(self._settings, "ai_summary_enabled", False)
+                    and getattr(self, "_board", None) is not None
+                    and getattr(self, "_thread_no", 0))
+
+    def _ai_sum_st(self) -> dict:
+        """このタブの要約の状態（スレが変わったら保存してある要約を読み直す）"""
+        b = getattr(self, "_board", None)
+        key = (getattr(b, "base_url", "") or "", int(getattr(self, "_thread_no", 0) or 0))
+        st = getattr(self, "_ai_sum", None)
+        if not st or st.get("key") != key:
+            st = {"key": key, "phase": "done", "busy": False,
+                  "cache": _ai.load_cache(*key) if key[0] and key[1] else {}}
+            self._ai_sum = st
+        return st
+
+    def _ai_summary_block(self) -> str:
+        if not self._ai_sum_enabled():
+            return ""
+        st = self._ai_sum_st()
+        if st.get("phase") == "done" and (st.get("cache") or {}).get("hidden"):
+            return ""
+        return _ai.block_html(st)
+
+    def _ai_summary_js(self, ensure: bool = False) -> str:
+        """要約の欄をページに合わせる JS（ensure=True: 無い時だけ入れる・あれば触らない）"""
+        import json as _json
+        h = self._ai_summary_block()
+        if ensure and not h:
+            return ""
+        return ("(function(h,e){var o=document.getElementById('__aisum');"
+                "if(o&&e)return;if(!h){if(o)o.remove();return;}"
+                "if(o){o.outerHTML=h;return;}"
+                "var op=document.querySelector('.res.op');"
+                "if(op&&op.closest&&op.closest('#_respool'))op=null;"
+                "if(op){op.insertAdjacentHTML('afterend',h);return;}"
+                "var b=document.getElementById('__aimgban');"
+                "if(b&&document.body&&b===document.body.firstElementChild){"
+                "b.insertAdjacentHTML('afterend',h);return;}"
+                "if(document.body)document.body.insertAdjacentHTML('afterbegin',h);})("
+                + _json.dumps(h, ensure_ascii=False) + "," + ("true" if ensure else "false")
+                + ");\n")
+
+    def apply_ai_summary(self) -> None:
+        """要約が届いた・設定を変えた → 今のページに反映する（読み込み中なら読み終わりで入る）"""
+        if getattr(self, "_thread_page_live", False):
+            _safe_run_js(self._view, self._ai_summary_js())
+
+    def _ai_sum_menu(self, menu) -> None:
+        """右クリックメニューに AI要約の項目を足す（使う設定の時だけ）"""
+        if not self._ai_sum_enabled() or not self._thread:
+            return
+        st = self._ai_sum_st()
+        c = st.get("cache") or {}
+        menu.addSeparator()
+        if st.get("busy"):
+            a = menu.addAction("AI要約を作っています…")
+            a.setEnabled(False)
+            return
+        if not c.get("summary"):
+            menu.addAction("このスレをAIで要約する").triggered.connect(
+                lambda: self.start_ai_summary(full=True))
+            return
+        menu.addAction("AI要約を更新する（新しいレスを足す）").triggered.connect(
+            lambda: self.start_ai_summary(full=False))
+        menu.addAction("AI要約を最初から作り直す").triggered.connect(
+            lambda: self.start_ai_summary(full=True))
+        if c.get("hidden"):
+            menu.addAction("AI要約を表示する").triggered.connect(
+                lambda: self._ai_sum_set_hidden(False))
+        else:
+            menu.addAction("AI要約を隠す").triggered.connect(
+                lambda: self._ai_sum_set_hidden(True))
+
+    def _ai_sum_set_hidden(self, hidden: bool) -> None:
+        st = self._ai_sum_st()
+        c = st.get("cache") or {}
+        st["phase"] = "done"
+        if c.get("summary"):
+            c["hidden"] = bool(hidden)
+            _ai.save_cache(*st["key"], c)
+        self.apply_ai_summary()
+
+    def _on_ai_sum_action(self, act: str) -> None:
+        """要約の欄のリンク（更新・隠す・もう一度・閉じる）"""
+        if not self._is_alive():
+            return
+        if act == "update":
+            self.start_ai_summary(full=False)
+        elif act == "retry":
+            self.start_ai_summary(full=bool(self._ai_sum_st().get("last_full", True)))
+        elif act == "hide":
+            self._ai_sum_set_hidden(True)
+        elif act == "close":
+            st = self._ai_sum_st()
+            st["phase"] = "done"
+            st.pop("error", None)
+            self.apply_ai_summary()
+
+    def start_ai_summary(self, full: bool = False) -> None:
+        """要約を頼む（裏で1回だけ送る。送り直さない）。full=False なら前の要約＋新しいレスだけ"""
+        from PySide6.QtWidgets import QMessageBox
+        if not self._ai_sum_enabled() or not self._thread:
+            return
+        st = self._ai_sum_st()
+        if st.get("busy"):
+            return
+        key = _ai.load_key()
+        if not key:
+            QMessageBox.information(
+                self, "AI要約",
+                "Gemini の API キーがまだありません。\n"
+                "設定 →［AI要約］タブで、Google AI Studio で作った API キーを入れてください。")
+            return
+        prev = None if full else (st.get("cache") or None)
+        try:
+            _hidden, _delnos, _is_ng, _reveal = self._mode_marker_sets()
+            skip = lambda r: bool(_is_ng(r) or (r.no in _hidden))
+        except Exception:
+            skip = None
+        b = self._board
+        text, info = _ai.build_prompt(self._thread, getattr(b, "name", "") or "", skip, prev)
+        if text is None:
+            self._show_toast("AI要約: 新しいレスはありません" if prev else
+                             "AI要約: 送れるレスがありません")
+            return
+        model = (getattr(self._settings, "ai_gemini_model", "") or _ai.DEFAULT_MODEL).strip()
+        length = int(getattr(self._settings, "ai_summary_length", 1) or 0)
+        st["busy"] = True
+        st["phase"] = "busy"
+        st["last_full"] = bool(full)
+        st.pop("error", None)
+        if st.get("cache"):
+            st["cache"].pop("hidden", None)
+        self.apply_ai_summary()
+        skey = st["key"]
+        prev_c = dict(st.get("cache") or {})
+        import weakref as _wr
+        ref = _wr.ref(self)
+        print(f"[AI] 要約を頼みます: No.{skey[1]} {info.get('count', 0)}件"
+              f"{'（差分）' if info.get('incremental') else ''} {len(text)}字 model={model}")
+
+        def _run():
+            res = {"key": skey}
+            try:
+                out = _ai.summarize(text, key, model, length)
+                c = {"summary": out["summary"], "model": out["model"],
+                     "last_no": info["last_no"], "last_idx": info["last_idx"],
+                     "first_idx": (int(prev_c.get("first_idx", 0) or 0)
+                                   if info.get("incremental") else max(0, int(info.get("first", 0)))),
+                     "t": int(time.time()),
+                     "tokens_in": out["tokens_in"], "tokens_out": out["tokens_out"]}
+                _ai.save_cache(skey[0], skey[1], c)     # タブが閉じられても次に開けば出る
+                res.update(ok=True, cache=c)
+                print(f"[AI] 要約できました: No.{skey[1]} 入力{out['tokens_in']} 出力{out['tokens_out']}")
+            except _ai.AiError as e:
+                res.update(ok=False, error=str(e))
+                print(f"[AI] 要約できません: {e}")
+            except Exception as e:
+                res.update(ok=False, error=f"{type(e).__name__}: {e}")
+                print(f"[AI] 要約できません: {type(e).__name__}: {e}")
+            v = ref()
+            if v is not None:
+                try:
+                    v._ai_sum_ready.emit(res)
+                except RuntimeError:
+                    pass                    # タブはもう閉じられた
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_ai_sum_ready(self, res) -> None:
+        st = self._ai_sum_st()
+        if res.get("key") != st.get("key"):
+            return                          # 別のスレになった（保存は済んでいる）
+        st["busy"] = False
+        if res.get("ok"):
+            st["phase"] = "done"
+            st["cache"] = res.get("cache") or {}
+            st.pop("error", None)
+        else:
+            st["phase"] = "error"
+            st["error"] = res.get("error") or "できませんでした"
+        self.apply_ai_summary()
 
     def load_thread(self, board: BoardInfo, thread_no: int, open_mode: str = ""):
         # 同一スレのフルGETが実行中なら重複起動をスキップする。
@@ -9171,6 +9364,17 @@ class ThreadView(_MouseGestureMixin, QWidget):
         if '<head>' in html:
             html = html.replace('<head>', f'<head><base href="{base_href}">', 1)
 
+        # AI要約の欄（使う設定で要約がある時）。返信モードはスレ本文の直後の目印の所、
+        # 画像・引用モードはページの一番上（支援バナーより下）。指紋には入れない
+        _aisum = self._ai_summary_block()
+        if _aisum:
+            if "<!--aisum-->" in html:
+                html = html.replace("<!--aisum-->", _aisum, 1)
+            else:
+                _bm = re.search(r"<body[^>]*>", html)
+                if _bm:
+                    html = html[:_bm.end()] + _aisum + html[_bm.end():]
+
         # あいもげのスレの支援バナーを一番上に（どのモードの読み込みでも。指紋には入れない）
         _ban = self._aimg_banner_block()
         if _ban:
@@ -10079,6 +10283,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 menu.addSeparator()
                 act_zip = menu.addAction("このスレの画像をまとめて保存（過去ログの ZIP）…")
                 act_zip.triggered.connect(lambda: self._aimg_save_archive_zip(_tno))
+        self._ai_sum_menu(menu)          # AI要約（使う設定の時だけ）
         return menu
 
     def _aimg_save_archive_zip(self, no: int):
@@ -10437,7 +10642,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # スレッドページのDOMがロード完了 → モード切替をDOM入替で行える
         self._thread_page_live = True
         # 読み込む HTML を作った後に支援バナーが届いていたら、ここで入れる
-        _bj = self._aimg_banner_ensure_js()
+        _bj = self._aimg_banner_ensure_js() + self._ai_summary_js(ensure=True)
         if _bj:
             _safe_run_js(self._view, _bj)
         self._restore_bands()   # 読み込み直しで消えた赤帯を貼り直す
@@ -11292,7 +11497,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             "if(u){document.head.insertBefore(s,u);}else{document.head.appendChild(s);}"
             "})();\n"
             f"document.body.innerHTML = {body_js};\n"
-            + self._aimg_banner_ensure_js() +
+            + self._aimg_banner_ensure_js() + self._ai_summary_js(ensure=True) +
             "document.body.dataset.mode='quote';\n"
             # body要素は残るので、モードの目印とぼかしは切替のたびに入れ直す
             "if(window.setPageMode)setPageMode('quote');\n"
@@ -11525,7 +11730,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             # 一括保存の選択UI関数（返信ページ由来のheadには無いため注入・多重ガード付き）
             + _GAL_SEL_JS + "\n"
             "document.body.innerHTML = " + grid_js + ";\n"
-            + self._aimg_banner_ensure_js() +
+            + self._aimg_banner_ensure_js() + self._ai_summary_js(ensure=True) +
             "document.body.dataset.mode='image';\n"
             # body要素は残るので、モードの目印とぼかしは切替のたびに入れ直す
             "if(window.setPageMode)setPageMode('image');\n"

@@ -2899,6 +2899,8 @@ def thread_to_html(thread, show_deleted: bool = False,
                                del_nos=del_nos,
                                ng_reveal=ng_reveal,
                                divider_html=_op_divider if i == 0 else ""))
+        if i == 0 and not for_save:
+            rows.append('<!--aisum-->')   # AI要約の欄を入れる所（読み込む時に差し替える）
     rows.append('<div class="thread-end"></div>')
     # 落ちかけ判定: contdispを赤字にするJSが存在する = thread.is_expiring
     # 仮赤字(pseudo_expiring)設定ONで保存残りが少ない場合も同じバナーを出す

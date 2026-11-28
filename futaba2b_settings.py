@@ -935,6 +935,11 @@ class AppSettings:
         self.video_save_panel_open: bool   = False   # 動画プレーヤーの保存先パネルを開いておく
         self.video_loop: bool              = True    # 動画を最後まで再生したら頭から繰り返す（動画の窓・画像タブ）
         self.ul_video_thumb: bool          = False   # あぷの動画（mp4）のサムネを1コマ目から作る（見えた物だけ・20MBまで。既定は切）
+        # AI要約（Gemini。futaba2b_ai）。既定は使わない。API キーは設定ファイルではなく
+        # data/ai_key.json に暗号化して置く
+        self.ai_summary_enabled: bool      = False
+        self.ai_gemini_model: str          = "gemini-flash-latest"
+        self.ai_summary_length: int        = 1       # 0=短め 1=普通 2=詳しめ
         self.update_skip_css: bool         = True    # アップデート時にCSSを上書きしない
         self.update_skip_theme: bool       = True    # アップデート時に書き換えたtheme.jsonを上書きしない
         # [表示]
@@ -1485,6 +1490,8 @@ class AppSettings:
                 ("img_overlay_res", False), ("img_overlay_info", False),
                 ("image_window_on_top", False), ("video_window_on_top", False),
                 ("video_volume", 80), ("video_save_panel_open", False), ("video_loop", True), ("ul_video_thumb", False),
+                ("ai_summary_enabled", False), ("ai_gemini_model", "gemini-flash-latest"),
+                ("ai_summary_length", 1),
                 ("update_skip_css", True), ("update_skip_theme", True),
                 ("image_resize_use", True), ("image_resize_size", 200),
                 ("show_image_external", False), ("disp_ikioi", False),
@@ -1777,7 +1784,8 @@ class AppSettings:
             # 保存しても起動のたびに既定へ戻る（レス・情報チェックが戻らなかった）
             "img_overlay_res", "img_overlay_info",
             "image_window_on_top", "video_window_on_top",
-            "video_volume", "video_save_panel_open", "video_loop", "ul_video_thumb", "update_skip_css",
+            "video_volume", "video_save_panel_open", "video_loop", "ul_video_thumb",
+            "ai_summary_enabled", "ai_gemini_model", "ai_summary_length", "update_skip_css",
             "update_skip_theme",
             "image_resize_use", "image_resize_size", "show_image_external",
             "disp_ikioi", "show_self_res_mark", "delete_key", "board_start_action", "url_count",

@@ -7016,6 +7016,11 @@ class AppSettingsDialog(QDialog):
         nb.addTab(_scroll(self._build_aimg_tab()), "あいもげ")
 
         # ══════════════════════════════════════════════════════════════════
+        # Tab: AI要約（Gemini。既定は使わない）
+        # ══════════════════════════════════════════════════════════════════
+        nb.addTab(_scroll(self._build_ai_tab()), "AI要約")
+
+        # ══════════════════════════════════════════════════════════════════
         # Tab: ショートカット
         # ══════════════════════════════════════════════════════════════════
         w_sc = QWidget(); f_sc = QVBoxLayout(w_sc)
@@ -7345,6 +7350,121 @@ class AppSettingsDialog(QDialog):
         f.addStretch()
         return w
 
+    def _build_ai_tab(self) -> QWidget:
+        """AI要約のタブ: 使う・API キー・AI の種類・長さ（futaba2b_ai）"""
+        import futaba2b_ai as _ai
+        w = QWidget(); f = QVBoxLayout(w)
+        self._ai_enabled = QCheckBox("AI要約を使う（スレの右クリックに「このスレをAIで要約する」を出す）")
+        f.addWidget(self._ai_enabled)
+        _warn = QLabel(
+            "※ 使うと、要約を頼んだスレの本文が Google の Gemini に送られます"
+            "（NG・削除したレスは送りません。画像・ID・IP も送りません）。\n"
+            "※ Gemini の無料枠では、送った内容が Google の製品の改善に使われることがあります。\n"
+            "※ 要約は、右クリックで頼んだ時だけ作ります（勝手には送りません）。")
+        _warn.setWordWrap(True)
+        _warn.setStyleSheet("color: #cc1105;")
+        f.addWidget(_warn)
+
+        g_key = QGroupBox("Gemini の API キー"); f.addWidget(g_key)
+        kl = QVBoxLayout(g_key)
+        self._ai_key_lbl = QLabel("")
+        self._ai_key_lbl.setWordWrap(True)
+        kl.addWidget(self._ai_key_lbl)
+        self._ai_key_edit = QLineEdit()
+        self._ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ai_key_edit.setPlaceholderText("新しいキーを入れる時だけ（Google AI Studio で作った API キー）")
+        kl.addWidget(self._ai_key_edit)
+        krow = QHBoxLayout()
+        b_get = QPushButton("キーの作り方（Google AI Studio をブラウザで開く）")
+        b_del = QPushButton("保存したキーを消す…")
+        for b in (b_get, b_del):
+            b.setAutoDefault(False)
+            krow.addWidget(b)
+        krow.addStretch()
+        kl.addLayout(krow)
+        _kn = QLabel("※ キーは Windows の保護で暗号化して、この PC のこのユーザーだけが読める形で"
+                     "保存します（設定ファイルには入れません）。\n"
+                     "※ Google のアカウントでログインして「API キーを作成」を押すと作れます。")
+        _kn.setWordWrap(True); _kn.setStyleSheet("color: gray; font-size: 8pt;")
+        kl.addWidget(_kn)
+
+        def _open_key_page():
+            import webbrowser
+            webbrowser.open(_ai.KEY_PAGE_URL)
+
+        def _del_key():
+            if not _ai.has_key():
+                return
+            if QMessageBox.question(self, "AI要約", "保存した API キーを消しますか？",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            _ai.delete_key()
+            self._ai_refresh_key()
+        b_get.clicked.connect(_open_key_page)
+        b_del.clicked.connect(_del_key)
+        self._ai_btn_del = b_del
+
+        g_m = QGroupBox("要約のしかた"); f.addWidget(g_m)
+        fm = QFormLayout(g_m)
+        mrow = QHBoxLayout()
+        self._ai_model = QComboBox()
+        self._ai_model.setEditable(True)
+        self._ai_model.setMinimumContentsLength(24)
+        self._ai_model.addItem(_ai.DEFAULT_MODEL)
+        b_list = QPushButton("一覧を取る（つながるか確かめる）")
+        b_list.setAutoDefault(False)
+        mrow.addWidget(self._ai_model, 1)
+        mrow.addWidget(b_list)
+        fm.addRow("AI の種類:", mrow)
+        self._ai_length = QComboBox()
+        for name, chars, _items in _ai.LENGTHS:
+            self._ai_length.addItem(f"{name}（{chars}）")
+        fm.addRow("要約の長さ:", self._ai_length)
+        _mn = QLabel(f"※ 「{_ai.DEFAULT_MODEL}」は、Google がその時いちばん新しい Flash に向けている名前です。\n"
+                     "※ 2回目からは「前の要約＋新しいレス」だけを送るので、無料枠の消費が少なくて済みます。")
+        _mn.setWordWrap(True); _mn.setStyleSheet("color: gray; font-size: 8pt;")
+        fm.addRow(_mn)
+
+        def _list_models():
+            key = self._ai_key_edit.text().strip() or _ai.load_key()
+            if not key:
+                QMessageBox.information(self, "AI要約", "先に API キーを入れてください。")
+                return
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                names = _ai.list_models(key)
+                err = ""
+            except _ai.AiError as e:
+                names, err = [], str(e)
+            except Exception as e:
+                names, err = [], f"{type(e).__name__}: {e}"
+            finally:
+                QApplication.restoreOverrideCursor()
+            if err:
+                QMessageBox.warning(self, "AI要約", err)
+                return
+            cur = self._ai_model.currentText().strip()
+            self._ai_model.clear()
+            for n in [_ai.DEFAULT_MODEL] + [n for n in names if n != _ai.DEFAULT_MODEL]:
+                self._ai_model.addItem(n)
+            self._ai_model.setCurrentText(cur or _ai.DEFAULT_MODEL)
+            QMessageBox.information(self, "AI要約",
+                                    f"つながりました。使える AI の種類は {len(names)} 個です。")
+        b_list.clicked.connect(_list_models)
+        f.addStretch()
+        return w
+
+    def _ai_refresh_key(self):
+        import futaba2b_ai as _ai
+        try:
+            ok = _ai.has_key()
+            self._ai_key_lbl.setText("API キーは保存されています。" if ok
+                                     else "API キーはまだありません。")
+            self._ai_btn_del.setEnabled(ok)
+        except RuntimeError:
+            pass                    # 窓はもう閉じられた
+
     def _aimg_refresh_auth(self):
         a = self._aimg
         if a is None:
@@ -7369,6 +7489,17 @@ class AppSettingsDialog(QDialog):
         self._aimg_thread_banner_hidden.setChecked(bool(getattr(_s0, "aimg_thread_banner_hidden", False)))
         self._aimg_banner_bottom.setChecked(bool(getattr(_s0, "aimg_banner_bottom", False)))
         self._aimg_refresh_auth()
+        # AI要約
+        self._ai_enabled.setChecked(bool(getattr(_s0, "ai_summary_enabled", False)))
+        _m = (getattr(_s0, "ai_gemini_model", "") or "").strip()
+        if _m:
+            self._ai_model.setCurrentText(_m)
+        try:
+            _ln = int(getattr(_s0, "ai_summary_length", 1) or 0)
+        except (TypeError, ValueError):
+            _ln = 1
+        self._ai_length.setCurrentIndex(max(0, min(self._ai_length.count() - 1, _ln)))
+        self._ai_refresh_key()
         s = self._settings
 
         # スレッド
@@ -7587,6 +7718,19 @@ class AppSettingsDialog(QDialog):
         s.aimg_banner_hidden      = self._aimg_banner_hidden.isChecked()
         s.aimg_thread_banner_hidden = self._aimg_thread_banner_hidden.isChecked()
         s.aimg_banner_bottom      = self._aimg_banner_bottom.isChecked()
+
+        # AI要約（キーは設定ファイルに入れず、暗号化して別に置く）
+        import futaba2b_ai as _ai
+        s.ai_summary_enabled      = self._ai_enabled.isChecked()
+        s.ai_gemini_model         = self._ai_model.currentText().strip() or _ai.DEFAULT_MODEL
+        s.ai_summary_length       = self._ai_length.currentIndex()
+        _k = self._ai_key_edit.text().strip()
+        if _k:
+            if not _ai.save_key(_k):
+                QMessageBox.warning(self, "AI要約",
+                                    "API キーを暗号化して保存できませんでした。\n"
+                                    "2BP を閉じるまでは使えますが、次に起動した時にもう一度入れてください。")
+            self._ai_key_edit.clear()
 
         # スレッド
         s.pin_after_post          = self._pin_after_post.isChecked()

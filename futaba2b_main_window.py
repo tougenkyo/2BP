@@ -6170,6 +6170,7 @@ class MainWindow(QMainWindow):
         _keys = ("aimg_show_tags", "aimg_show_ai_title", "aimg_show_ai_summary",
                  "aimg_banner_hidden", "aimg_thread_banner_hidden", "aimg_banner_bottom")
         _before = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
+        _ai_before = bool(getattr(s, "ai_summary_enabled", False))
         dlg = AppSettingsDialog(s, on_apply=self._on_settings_applied,
                                 parent=self, aimg=self._aimg_settings_hooks())
         if tab_name:
@@ -6182,6 +6183,14 @@ class MainWindow(QMainWindow):
         _after = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         if _after != _before:
             self._apply_aimg_settings(_before, _after)
+        if bool(getattr(s, "ai_summary_enabled", False)) != _ai_before:
+            # AI要約を使う・使わないを変えた → 開いているスレの要約の欄を出し入れする
+            for v in self._all_thread_views():
+                try:
+                    if hasattr(v, "apply_ai_summary"):
+                        v.apply_ai_summary()
+                except RuntimeError:
+                    pass
 
     def _apply_aimg_settings(self, before: dict, after: dict):
         """設定［あいもげ］を変えた後: 支援バナーは描き直し・出し入れ、タグ・AI はスレを読み直す"""
