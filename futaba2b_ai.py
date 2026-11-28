@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """futaba2b_ai.py  ─  スレの流れを AI（Google の Gemini）で要約する
 
-  ・既定は使わない（設定［AI要約］で「使う」にした人だけ）。
+  ・既定は使わない（設定［AI］で「使う」にした人だけ）。
   ・要約は、右クリックで頼んだ時だけ作る（勝手には送らない）。
   ・送るのはレスの番号・そうだねの数・本文だけ。NG・削除したレス、画像、ID/IP は送らない。
   ・API キーは利用者が Google AI Studio で作った物。Windows の保護（DPAPI・今のユーザーだけが
@@ -182,10 +182,12 @@ def _idx(r, pos: int) -> int:
     return i if (i or pos == 0 or getattr(r, "is_op", False)) else pos
 
 
-def res_lines(res_list, skip=None, after_no: int = 0) -> tuple[list[str], int, int, int]:
+def res_lines(res_list, skip=None, after_no: int = 0, only=None,
+              mark: int = 0) -> tuple[list[str], int, int, int]:
     """レスを「[番号] (そうだねN) 本文」の形にする。
     skip(res) が True のレス（NG など）・削除されたレス・本文が無いレスは入れない。
-    after_no より後の記事番号だけ（差分の更新用）。
+    after_no より後の記事番号だけ（差分の更新用）。only（記事番号の集まり）があればそれだけ。
+    mark の記事番号のレスには「★聞かれているレス」と付ける。
     戻り値: (行のリスト, 入れた件数, 入れた最初の通し番号, 入れた最後の通し番号)"""
     out: list[str] = []
     n = 0
@@ -196,6 +198,8 @@ def res_lines(res_list, skip=None, after_no: int = 0) -> tuple[list[str], int, i
         except (TypeError, ValueError):
             continue
         if after_no and no <= after_no:
+            continue
+        if only is not None and no not in only:
             continue
         if getattr(r, "is_deleted", False):
             continue
@@ -217,6 +221,8 @@ def res_lines(res_list, skip=None, after_no: int = 0) -> tuple[list[str], int, i
             head += f" (そうだね{sod})"
         if getattr(r, "image_url", ""):
             head += " [画像あり]"
+        if mark and no == mark:
+            head += " ★聞かれているレス"
         out.append(f"{head}\n{txt}")
         n += 1
         if first < 0:
@@ -278,6 +284,185 @@ def build_prompt(thread, board_name: str = "", skip=None, prev: Optional[dict] =
     return text, info
 
 
+# ── 未読分だけの要約 ──────────────────────────────────────────────────────
+UNREAD_CONTEXT = 8           # 未読の前に、流れを知るために付ける既読のレスの数
+
+def unread_nos(thread) -> list[int]:
+    """未読（前に見た後に増えた）レスの記事番号。スレ本文は入れない"""
+    out = []
+    for r in getattr(thread, "res_list", None) or []:
+        if getattr(r, "is_new", False) and not getattr(r, "is_op", False):
+            try:
+                out.append(int(r.no))
+            except (TypeError, ValueError, AttributeError):
+                pass
+    return out
+
+
+def build_unread_prompt(thread, board_name: str = "", skip=None):
+    """未読分だけを要約する文章。前に見た所の直前の数レスとスレ本文は、流れを知るための参考に付ける。
+    戻り値: (文章, 情報dict) / 未読が無ければ (None, 情報dict)"""
+    rl = list(getattr(thread, "res_list", None) or [])
+    new = set(unread_nos(thread))
+    info = {"count": 0}
+    if not new:
+        return None, info
+    first_pos = next((i for i, r in enumerate(rl) if getattr(r, "no", None) in new), len(rl))
+    ctx = set()
+    if rl:
+        ctx.add(int(rl[0].no))
+    for r in rl[max(1, first_pos - UNREAD_CONTEXT):first_pos]:
+        ctx.add(int(r.no))
+    c_lines, _cn, _cf, _cl = res_lines(rl, skip, only=ctx)
+    lines, n, first, last = res_lines(rl, skip, only=new)
+    info.update(count=n, first=first, last=last)
+    if not n:
+        return None, info
+    text = (thread_header(thread, board_name, n) + "\n\n"
+            "# 前の流れ（参考。ここは要約しない）\n" + "\n\n".join(c_lines) + "\n\n"
+            f"# 未読のレス（{first}〜{last}）\n" + "\n\n".join(lines) + "\n\n"
+            "# お願い\n"
+            "「未読のレス」だけの流れを要約してください（利用者が前に見た後に増えた分です）。"
+            "書き方は同じです。レス番号の範囲は未読のレスの番号を使ってください。")
+    return text, info
+
+
+# ── スレへの質問 ──────────────────────────────────────────────────────────
+def qa_system(thread, board_name: str = "", skip=None) -> str:
+    """スレへの質問に答える時の指示（スレの全部のレスを付ける）"""
+    lines, n, _f, _l = res_lines(getattr(thread, "res_list", None) or [], skip)
+    return (
+        "あなたは日本の画像掲示板「ふたば☆ちゃんねる」のスレッドについて、利用者の質問に答えるアシスタントです。\n"
+        "\n"
+        "# 答え方\n"
+        "- 下のスレッドに書かれていることだけを元に、日本語で短く答える（長くても300字くらい）\n"
+        "- 根拠にしたレスは [番号] の形で必ず示す（例：「[12] で〜と書かれています」）。番号は各レスの頭の [番号]\n"
+        "- スレッドに書かれていないことは「スレには書かれていません」と答え、想像で補わない\n"
+        "- ネットスラングや略称の意味を聞かれたら、一般的な意味も短く説明してよい\n"
+        "- 下品な表現は穏やかな言い方にする。個人を特定できる情報は書かない\n"
+        "- 前置きや締めの挨拶は書かない\n"
+        "\n" + thread_header(thread, board_name, n) + "\n\n# スレッド本文\n" + "\n\n".join(lines)
+    )
+
+
+# ── このレスの意味 ────────────────────────────────────────────────────────
+EXPLAIN_BEFORE = 8
+EXPLAIN_AFTER = 5
+
+
+def build_explain_prompt(thread, no: int, board_name: str = "", skip=None, links=None):
+    """「このレスの意味は？」の文章。スレ本文・そのレスが引用している元（さかのぼって）・
+    前の数レス・そのレスへの返信を付ける。links は _quote_tree_links の (res_map, children, parent_of)。
+    戻り値: (文章, 通し番号) / そのレスが無ければ (None, -1)"""
+    rl = list(getattr(thread, "res_list", None) or [])
+    pos = next((i for i, r in enumerate(rl) if int(getattr(r, "no", 0) or 0) == int(no)), -1)
+    if pos < 0:
+        return None, -1
+    keep = {int(rl[0].no), int(no)}
+    for r in rl[max(1, pos - EXPLAIN_BEFORE):pos]:
+        keep.add(int(r.no))
+    if links:
+        _rm, children, parent_of = links
+        p = parent_of.get(int(no))
+        for _ in range(10):                      # 引用の元をさかのぼる
+            if p is None:
+                break
+            keep.add(int(p))
+            p = parent_of.get(int(p))
+        for c in (children.get(int(no)) or [])[:EXPLAIN_AFTER]:
+            keep.add(int(c))
+    else:
+        for r in rl[pos + 1:pos + 1 + EXPLAIN_AFTER]:
+            keep.add(int(r.no))
+    lines, n, _f, _l = res_lines(rl, skip, only=keep, mark=int(no))
+    idx = _idx(rl[pos], pos)
+    text = (thread_header(thread, board_name, n) + "\n\n# 関係するレス\n" + "\n\n".join(lines) + "\n\n"
+            f"# お願い\n★の付いたレス [{idx}] は、どういう意味ですか？\n"
+            "- 何に対しての発言か（引用元・前の流れ）、言いたいこと、使われているネットスラング・略称・"
+            "ネタ元があればその意味を、日本語で短く説明してください（200〜300字くらい）\n"
+            "- 根拠にしたレスは [番号] で示してください\n"
+            "- 分からない部分は分からないと書き、想像で補わないでください\n"
+            "- 前置きや締めの挨拶は書かないでください")
+    return text, idx
+
+
+# ── 書き込みの誤字脱字チェック ────────────────────────────────────────────
+TYPO_SYSTEM = (
+    "あなたは日本語の文章の誤字・脱字だけを直すアシスタントです。"
+    "文章は画像掲示板「ふたば☆ちゃんねる」への書き込みです。\n"
+    "\n"
+    "# 直し方\n"
+    "- 直すのは、はっきりした誤字・脱字・変換ミス・打ち間違い（同じ字の重複など）だけ\n"
+    "- 文体・言い回し・口調・句読点の好みは変えない。文を書き足したり削ったりしない\n"
+    "- ネットスラング・顔文字・アスキーアート・草（w）・わざと崩した書き方・半角カナ・伏せ字は直さない\n"
+    "- 「>」で始まる行（引用）は1文字も変えない\n"
+    "- 改行の位置は変えない\n"
+    "- 直す所が無ければ、元の文をそのまま corrected に入れ、points は空にする\n"
+    "\n"
+    "# 返し方（JSON）\n"
+    "- corrected: 直した後の全文\n"
+    "- points: 直した所の説明の配列（例：「『以外と』→『意外と』（変換ミス）」）\n"
+)
+
+TYPO_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "corrected": {"type": "STRING"},
+        "points": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": ["corrected", "points"],
+}
+
+
+def typo_check(text: str, key: str, model: str = None) -> dict:
+    """書き込みの誤字脱字を調べる（本文だけを送る）。
+    戻り値: {"corrected", "points", "changed", "sec", "model"}。できなかった時は AiError"""
+    src = (text or "").replace("\r\n", "\n")
+    if not src.strip():
+        raise AiError("調べる文がありません。")
+    out = generate(TYPO_SYSTEM, [{"role": "user", "parts": [{"text": src}]}], key,
+                   model or DEFAULT_MODEL, json_schema=TYPO_SCHEMA, max_out=4096)
+    raw = out["summary"].strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw)
+    try:
+        d = json.loads(raw)
+    except Exception:
+        raise AiError("Gemini の返事を読めませんでした（形が違いました）。もう一度試してください。")
+    cor = str(d.get("corrected") or "").replace("\r\n", "\n")
+    pts = [str(p) for p in (d.get("points") or []) if str(p).strip()]
+    if not cor.strip():
+        cor = src
+    # 引用の行は変えさせない約束。変わっていたら、その行だけ元に戻す（行の数が同じ時）
+    s_lines, c_lines = src.split("\n"), cor.split("\n")
+    if len(s_lines) == len(c_lines):
+        c_lines = [s if s.lstrip().startswith(">") else c for s, c in zip(s_lines, c_lines)]
+        cor = "\n".join(c_lines)
+    changed = cor != src
+    if not changed:
+        pts = []
+    return {"corrected": cor, "points": pts, "changed": changed,
+            "sec": out["sec"], "model": out["model"]}
+
+
+def diff_html(src: str, cor: str) -> str:
+    """直した所に色を付けた HTML（消した字は赤の取り消し線、足した字は緑の太字）"""
+    import difflib
+    sm = difflib.SequenceMatcher(None, src, cor, autojunk=False)
+    out = []
+    for op, a0, a1, b0, b1 in sm.get_opcodes():
+        if op == "equal":
+            out.append(_esc(src[a0:a1]))
+            continue
+        if a1 > a0:
+            out.append('<span style="color:#c0504d;text-decoration:line-through">'
+                       + _esc(src[a0:a1]) + '</span>')
+        if b1 > b0:
+            out.append('<span style="color:#1a7f37;font-weight:bold;background:#e6ffec">'
+                       + _esc(cor[b0:b1]) + '</span>')
+    return "".join(out).replace("\n", "<br>")
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Gemini への送信
 # ══════════════════════════════════════════════════════════════════════════════
@@ -311,12 +496,12 @@ def _api_error(status: int, body: str) -> AiError:
                        "1日の枠は日本時間の夕方17時ごろ（夏は16時ごろ）に戻ります。"
                        "1分あたりの上限なら、少し待つと使えます。")
     if reason == "API_KEY_INVALID" or "api key not valid" in low or "api_key_invalid" in low:
-        return AiError("API キーが正しくありません。設定［AI要約］でキーを確かめてください。")
+        return AiError("API キーが正しくありません。設定［AI］でキーを確かめてください。")
     if status == 403:
         return AiError("この API キーでは Gemini を使えません（権限がありません）。"
                        "Google AI Studio でキーを確かめてください。")
     if status == 404:
-        return AiError("指定した AI の種類が見つかりません。設定［AI要約］の［一覧を取る］で選び直してください。")
+        return AiError("指定した AI の種類が見つかりません。設定［AI］の［一覧を取る］で選び直してください。")
     if status in (500, 502, 503, 504):
         return AiError("Gemini が混み合っているか、一時的に使えません。少し待ってからもう一度試してください。")
     if status == 400 and ("location" in low or "region" in low):
@@ -382,22 +567,34 @@ _BLOCK_FIN = ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION")
 
 def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1,
               on_text=None) -> dict:
-    """Gemini に要約を頼む（書いた所から少しずつ受け取る。on_text(ここまでの文) を呼ぶ）。
+    """スレの要約を頼む（generate に要約の指示を付けて送る）"""
+    return generate(system_prompt(length), [{"role": "user", "parts": [{"text": text}]}],
+                    key, model, on_text=on_text)
+
+
+def generate(system: str, contents: list, key: str, model: str = DEFAULT_MODEL,
+             on_text=None, json_schema: Optional[dict] = None, max_out: int = 8192) -> dict:
+    """Gemini に頼む（書いた所から少しずつ受け取る。on_text(ここまでの文) を呼ぶ）。
+    contents は Gemini の形（[{"role": "user"|"model", "parts": [{"text"}]}]）。
+    json_schema を渡すと、その形の JSON で返させる。
     送り直すのは、中身が処理されていないと分かる次の2つだけ:
       ・考える量の指定をその種類が受け付けなかった（400）→ 次に少ない指定で送る（最大3回）
       ・混み合って断られた（503）→ 3秒待って1回だけ
     時間切れ・途中で切れた・回数の上限（429）などでは送り直さない。
-    戻り値: {"summary", "model", "tokens_in", "tokens_out", "tokens_think", "sec", "think"}。
+    戻り値: {"summary"（返ってきた文）, "model", "tokens_in", "tokens_out", "tokens_think", "sec", "think"}。
     できなかった時は AiError"""
     import requests
     if not key:
-        raise AiError("API キーがありません。設定［AI要約］でキーを入れてください。")
+        raise AiError("API キーがありません。設定［AI］でキーを入れてください。")
     m = _model_path(model)
     url = f"{API_HOST}/v1beta/models/{m}:streamGenerateContent?alt=sse"
-    gen = {"temperature": 0.3, "maxOutputTokens": 8192}
+    gen = {"temperature": 0.3, "maxOutputTokens": int(max_out)}
+    if json_schema:
+        gen["responseMimeType"] = "application/json"
+        gen["responseSchema"] = json_schema
     payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt(length)}]},
-        "contents": [{"role": "user", "parts": [{"text": text}]}],
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": contents,
         "generationConfig": gen,
     }
     t0 = time.monotonic()
@@ -414,7 +611,7 @@ def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1,
             r = _post(url, key, payload, stream=True)
         except requests.Timeout:
             raise AiError(f"Gemini から返事がありません（{int(time.monotonic() - t0)}秒で時間切れ）。"
-                          "もう一度試すか、設定［AI要約］で長さを「短め」にしてみてください。")
+                          "もう一度試すか、設定［AI］で長さを「短め」にしてみてください。")
         except requests.RequestException as e:
             raise AiError(f"Gemini につながりません（{type(e).__name__}）。もう一度試してください。")
         if r.status_code == 200:
@@ -492,7 +689,7 @@ def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1,
         if fin in _BLOCK_FIN:
             raise AiError("スレの内容のため、Gemini が要約を断りました。")
         if fin == "MAX_TOKENS":
-            raise AiError("要約が長くなりすぎて途中で切れました。設定［AI要約］で長さを「短め」にしてみてください。")
+            raise AiError("要約が長くなりすぎて途中で切れました。設定［AI］で長さを「短め」にしてみてください。")
         raise AiError(f"Gemini から要約が返ってきませんでした（{fin or '理由不明'}）。")
     if fin in ("MAX_TOKENS", "CUT"):
         s += "\n（ここで切れました）"

@@ -161,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.599"
+APP_VER = "0.9.600"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2399,6 +2399,238 @@ def _catalog_hover_at_js(x: float, y: float) -> str:
     return ("(function(x,y){var t=document.elementFromPoint(x,y);"
             "var c=t&&t.closest?t.closest('[data-url]'):null;"
             "return c?(c.getAttribute('data-url')||''):'';})(%.1f,%.1f)" % (x, y))
+
+
+class _AiAskWindow(QDialog):
+    """「AIに聞く」窓（スレのタブごとに1つ。futaba2b_ai）。
+    スレへの質問・このレスの意味・未読分の要約を、会話の形で出す。答えの [番号] を押すとそのレスへ移る。
+    質問はスレの今のレスを全部付けて送り、前のやり取り（最大 MAX_TURNS 往復）も付けるので
+    「もっと詳しく」のような続きの質問もできる。頼んだ時だけ1回送る（送り直しは generate の決まりどおり）"""
+    _progress = Signal(object)
+    _done = Signal(object)
+    MAX_TURNS = 6
+
+    def __init__(self, view):
+        from PySide6.QtWidgets import QTextBrowser
+        import weakref as _wr
+        super().__init__(view, Qt.WindowType.Window)
+        self._view_ref = _wr.ref(view)
+        self.resize(600, 680)
+        lay = QVBoxLayout(self)
+        self._log = QTextBrowser()
+        self._log.setOpenLinks(False)
+        self._log.setOpenExternalLinks(False)
+        self._log.anchorClicked.connect(self._on_link)
+        lay.addWidget(self._log, 1)
+        self._status = QLabel("")
+        self._status.setStyleSheet("color: gray;")
+        lay.addWidget(self._status)
+        row = QHBoxLayout()
+        self._q = QLineEdit()
+        self._q.setPlaceholderText("スレについて聞きたいこと（例：店の名前は出てた？　結局どうなった？）")
+        self._q.returnPressed.connect(self.ask)
+        self._btn_ask = QPushButton("聞く")
+        self._btn_ask.setAutoDefault(False)
+        self._btn_ask.clicked.connect(self.ask)
+        row.addWidget(self._q, 1)
+        row.addWidget(self._btn_ask)
+        lay.addLayout(row)
+        row2 = QHBoxLayout()
+        self._btn_unread = QPushButton("未読分を要約")
+        self._btn_clear = QPushButton("会話を消す")
+        for b in (self._btn_unread, self._btn_clear):
+            b.setAutoDefault(False)
+            row2.addWidget(b)
+        _n = QLabel("答えの [番号] を押すと、そのレスへ移ります")
+        _n.setStyleSheet("color: gray; font-size: 8pt;")
+        row2.addStretch()
+        row2.addWidget(_n)
+        lay.addLayout(row2)
+        self._btn_unread.clicked.connect(lambda: self._call("ai_unread_summary"))
+        self._btn_clear.clicked.connect(self.clear)
+        self._entries: list = []       # {"label", "ask", "a", "err", "busy"}
+        self._busy = False
+        self._t0 = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._progress.connect(self._on_progress)
+        self._done.connect(self._on_done)
+        self.update_title()
+        self._render()
+
+    # ── 見た目 ──
+    def update_title(self):
+        v = self._view_ref()
+        th = getattr(v, "_thread", None) if v is not None else None
+        t = (getattr(th, "title", "") or "").strip() if th is not None else ""
+        if not t and th is not None and getattr(th, "res_list", None):
+            t = (th.res_list[0].comment_text or "").strip().split("\n")[0][:30]
+        self.setWindowTitle(f"AIに聞く — {t}" if t else "AIに聞く")
+
+    def _idx_map(self) -> dict:
+        v = self._view_ref()
+        th = getattr(v, "_thread", None) if v is not None else None
+        out = {}
+        for pos, r in enumerate(getattr(th, "res_list", None) or []):
+            out[_ai._idx(r, pos)] = int(r.no)
+        return out
+
+    def _linkify(self, text: str) -> str:
+        mp = self._idx_map()
+        h = _ai._esc(text)
+
+        def _a(m):
+            n = int(m.group(1))
+            return (f'<a href="res:{mp[n]}">[{n}]</a>' if n in mp else m.group(0))
+        h = re.sub(r"\[(\d{1,4})\]", _a, h)
+        return h.replace("\n", "<br>")
+
+    def _render(self):
+        parts = []
+        if not self._entries:
+            parts.append('<p style="color:gray">スレについて質問すると、スレのレスを元に答えます。<br>'
+                         'レスを右クリック →「No.○ の意味をAIに聞く」や、［未読分を要約］も使えます。</p>')
+        for e in self._entries:
+            parts.append(f'<p style="margin:8px 0 2px"><b>あなた：</b>{_ai._esc(e["label"])}</p>')
+            if e.get("err"):
+                parts.append(f'<p style="color:#c0504d;margin:0 0 6px 12px">{_ai._esc(e["a"])}</p>')
+            elif e.get("a"):
+                parts.append(f'<p style="margin:0 0 6px 12px"><b>AI：</b>{self._linkify(e["a"])}</p>')
+            elif e.get("busy"):
+                parts.append('<p style="color:gray;margin:0 0 6px 12px">考えています…</p>')
+        self._log.setHtml("".join(parts))
+        sb = self._log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _set_busy(self, on: bool):
+        self._busy = on
+        for w in (self._btn_ask, self._btn_unread, self._btn_clear, self._q):
+            w.setEnabled(not on)
+        if on:
+            self._t0 = time.monotonic()
+            self._status.setText("Gemini に聞いています…（0秒）")
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _tick(self):
+        if self._busy:
+            self._status.setText(f"Gemini に聞いています…（{int(time.monotonic() - self._t0)}秒）")
+
+    # ── 操作 ──
+    def _call(self, name: str, *a):
+        v = self._view_ref()
+        if v is not None:
+            getattr(v, name)(*a)
+
+    def _on_link(self, url):
+        s = url.toString()
+        if s.startswith("res:"):
+            try:
+                no = int(s[4:])
+            except ValueError:
+                return
+            v = self._view_ref()
+            if v is not None:
+                v._on_jump_to_res(no)
+                try:
+                    v.window().raise_()
+                except RuntimeError:
+                    pass
+
+    def clear(self):
+        if self._busy:
+            return
+        self._entries.clear()
+        self._status.setText("")
+        self._render()
+
+    def history(self) -> list:
+        """前のやり取り（できた物だけ・最大 MAX_TURNS 往復）を Gemini の形で"""
+        out = []
+        done = [e for e in self._entries if e.get("a") and not e.get("err") and not e.get("busy")]
+        for e in done[-self.MAX_TURNS:]:
+            out.append({"role": "user", "parts": [{"text": e["ask"]}]})
+            out.append({"role": "model", "parts": [{"text": e["a"]}]})
+        return out
+
+    def ask(self):
+        q = self._q.text().strip()
+        if not q or self._busy:
+            return
+        v = self._view_ref()
+        if v is None:
+            return
+        system = v._ai_qa_system()
+        if system is None:
+            return
+        if self.start(q, q, system, self.history() + [{"role": "user", "parts": [{"text": q}]}]):
+            self._q.clear()
+
+    def start(self, label: str, ask: str, system: str, contents: list) -> bool:
+        """1回頼む（窓に会話を足し、裏で送る）。キーが無い・頼んでいる途中なら False"""
+        if self._busy:
+            return False
+        key = _ai.load_key()
+        if not key:
+            QMessageBox.information(
+                self, "AI", "Gemini の API キーがまだありません。\n"
+                            "設定 →［AI］タブで、Google AI Studio で作った API キーを入れてください。")
+            return False
+        v = self._view_ref()
+        st = getattr(v, "_settings", None) if v is not None else None
+        model = (getattr(st, "ai_gemini_model", "") or _ai.DEFAULT_MODEL).strip()
+        self._entries.append({"label": label, "ask": ask, "a": "", "busy": True})
+        self._set_busy(True)
+        self._render()
+        self.update_title()
+        self.show(); self.raise_(); self.activateWindow()
+        import weakref as _wr
+        ref = _wr.ref(self)
+        print(f"[AI] 聞きます: {label[:40]} {sum(len(p['text']) for c in contents for p in c['parts'])}字 model={model}")
+
+        def _emit(sig_name, obj):
+            w = ref()
+            if w is not None:
+                try:
+                    getattr(w, sig_name).emit(obj)
+                except RuntimeError:
+                    pass                    # 窓（タブ）はもう閉じられた
+
+        def _run():
+            try:
+                out = _ai.generate(system, contents, key, model,
+                                   on_text=lambda s: _emit("_progress", s), max_out=4096)
+                res = {"ok": True, "text": out["summary"], "sec": out["sec"]}
+                print(f"[AI] 答えが来ました: {out['sec']}秒 入力{out['tokens_in']} 出力{out['tokens_out']}"
+                      f" ({out['model']})")
+            except _ai.AiError as e:
+                res = {"ok": False, "text": str(e)}
+                print(f"[AI] 答えをもらえません: {e}")
+            except Exception as e:
+                res = {"ok": False, "text": f"{type(e).__name__}: {e}"}
+                print(f"[AI] 答えをもらえません: {type(e).__name__}: {e}")
+            _emit("_done", res)
+        threading.Thread(target=_run, daemon=True).start()
+        return True
+
+    def _on_progress(self, s):
+        if self._busy and self._entries:
+            self._entries[-1]["a"] = s or ""
+            self._render()
+
+    def _on_done(self, r):
+        if not self._entries:
+            return
+        e = self._entries[-1]
+        e["busy"] = False
+        e["a"] = r.get("text") or ""
+        e["err"] = not r.get("ok")
+        self._set_busy(False)
+        self._status.setText(f"{r.get('sec', 0)}秒で答えました" if r.get("ok") else "")
+        self._render()
+        self._q.setFocus()
 
 
 def _quote_tree_links(res_list: list) -> tuple:
@@ -7951,9 +8183,13 @@ class ThreadView(_MouseGestureMixin, QWidget):
         """要約が届いた・設定を変えた → 今のページに反映する（読み込み中なら読み終わりで入る）"""
         if getattr(self, "_thread_page_live", False):
             _safe_run_js(self._view, self._ai_summary_js())
+        if not getattr(self._settings, "ai_summary_enabled", False):
+            w = getattr(self, "_ai_win", None)
+            if w is not None:
+                w.hide()                    # AI を使わない設定にした → 「AIに聞く」窓も閉じる
 
-    def _ai_sum_menu(self, menu) -> None:
-        """右クリックメニューに AI要約の項目を足す（使う設定の時だけ）"""
+    def _ai_sum_menu(self, menu, res_no: int = 0) -> None:
+        """右クリックメニューに AI の項目を足す（使う設定の時だけ）"""
         if not self._ai_sum_enabled() or not self._thread:
             return
         st = self._ai_sum_st()
@@ -7962,21 +8198,91 @@ class ThreadView(_MouseGestureMixin, QWidget):
         if st.get("busy"):
             a = menu.addAction("AI要約を作っています…")
             a.setEnabled(False)
-            return
-        if not c.get("summary"):
+        elif not c.get("summary"):
             menu.addAction("このスレをAIで要約する").triggered.connect(
                 lambda: self.start_ai_summary(full=True))
-            return
-        menu.addAction("AI要約を更新する（新しいレスを足す）").triggered.connect(
-            lambda: self.start_ai_summary(full=False))
-        menu.addAction("AI要約を最初から作り直す").triggered.connect(
-            lambda: self.start_ai_summary(full=True))
-        if c.get("hidden"):
-            menu.addAction("AI要約を表示する").triggered.connect(
-                lambda: self._ai_sum_set_hidden(False))
         else:
-            menu.addAction("AI要約を隠す").triggered.connect(
-                lambda: self._ai_sum_set_hidden(True))
+            menu.addAction("AI要約を更新する（新しいレスを足す）").triggered.connect(
+                lambda: self.start_ai_summary(full=False))
+            menu.addAction("AI要約を最初から作り直す").triggered.connect(
+                lambda: self.start_ai_summary(full=True))
+            if c.get("hidden"):
+                menu.addAction("AI要約を表示する").triggered.connect(
+                    lambda: self._ai_sum_set_hidden(False))
+            else:
+                menu.addAction("AI要約を隠す").triggered.connect(
+                    lambda: self._ai_sum_set_hidden(True))
+        # 「AIに聞く」窓を使う物（未読分の要約・質問・レスの意味）
+        n_new = len(_ai.unread_nos(self._thread))
+        if n_new:
+            menu.addAction(f"未読分をAIで要約する（{n_new}件）").triggered.connect(self.ai_unread_summary)
+        menu.addAction("AIに質問する…").triggered.connect(self.open_ai_ask)
+        if res_no > 0:
+            menu.addAction(f"No.{res_no} の意味をAIに聞く").triggered.connect(
+                lambda: self.ai_explain(res_no))
+
+    # ── 「AIに聞く」窓（未読分の要約・スレへの質問・このレスの意味） ──
+    def _ai_skip(self):
+        """送らないレス（NG・手動NG）を決める関数"""
+        try:
+            _hidden, _delnos, _is_ng, _reveal = self._mode_marker_sets()
+            return lambda r: bool(_is_ng(r) or (r.no in _hidden))
+        except Exception:
+            return None
+
+    def _ai_board_name(self) -> str:
+        return getattr(getattr(self, "_board", None), "name", "") or ""
+
+    def _ai_window(self, create: bool = True):
+        w = getattr(self, "_ai_win", None)
+        if w is None and create:
+            w = _AiAskWindow(self)
+            self._ai_win = w
+        return w
+
+    def open_ai_ask(self):
+        """右クリック →「AIに質問する…」: 窓を出して、質問の欄に入力できるようにする"""
+        if not self._ai_sum_enabled() or not self._thread:
+            return
+        w = self._ai_window()
+        w.update_title()
+        w.show(); w.raise_(); w.activateWindow()
+        w._q.setFocus()
+
+    def _ai_qa_system(self):
+        if not self._ai_sum_enabled() or not self._thread:
+            return None
+        return _ai.qa_system(self._thread, self._ai_board_name(), self._ai_skip())
+
+    def ai_unread_summary(self):
+        """未読（前に見た後に増えた）レスだけを要約して、「AIに聞く」窓に出す"""
+        if not self._ai_sum_enabled() or not self._thread:
+            return
+        text, info = _ai.build_unread_prompt(self._thread, self._ai_board_name(), self._ai_skip())
+        if text is None:
+            self._show_toast("AI: 未読のレスはありません")
+            return
+        length = int(getattr(self._settings, "ai_summary_length", 1) or 0)
+        label = f"未読分の要約（レス{info['first']}〜{info['last']}・{info['count']}件）"
+        self._ai_window().start(label, "未読のレスの流れを要約して", _ai.system_prompt(length),
+                                [{"role": "user", "parts": [{"text": text}]}])
+
+    def ai_explain(self, no: int):
+        """右クリック →「No.○ の意味をAIに聞く」: 引用元・前後・返信を付けて聞き、窓に出す"""
+        if not self._ai_sum_enabled() or not self._thread:
+            return
+        try:
+            links = _quote_tree_links(self._thread.res_list)
+        except Exception:
+            links = None
+        text, idx = _ai.build_explain_prompt(self._thread, int(no), self._ai_board_name(),
+                                             self._ai_skip(), links)
+        if text is None:
+            return
+        system = ("あなたは日本の画像掲示板「ふたば☆ちゃんねる」のレスの意味を説明するアシスタントです。"
+                  "渡されたレスだけを元に、日本語で短く説明してください。")
+        self._ai_window().start(f"[{idx}]（No.{no}）の意味は？", f"[{idx}] のレスはどういう意味？",
+                                system, [{"role": "user", "parts": [{"text": text}]}])
 
     def _ai_sum_set_hidden(self, hidden: bool) -> None:
         st = self._ai_sum_st()
@@ -8016,14 +8322,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
             QMessageBox.information(
                 self, "AI要約",
                 "Gemini の API キーがまだありません。\n"
-                "設定 →［AI要約］タブで、Google AI Studio で作った API キーを入れてください。")
+                "設定 →［AI］タブで、Google AI Studio で作った API キーを入れてください。")
             return
         prev = None if full else (st.get("cache") or None)
-        try:
-            _hidden, _delnos, _is_ng, _reveal = self._mode_marker_sets()
-            skip = lambda r: bool(_is_ng(r) or (r.no in _hidden))
-        except Exception:
-            skip = None
+        skip = self._ai_skip()
         b = self._board
         text, info = _ai.build_prompt(self._thread, getattr(b, "name", "") or "", skip, prev)
         if text is None:
@@ -10332,7 +10634,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 menu.addSeparator()
                 act_zip = menu.addAction("このスレの画像をまとめて保存（過去ログの ZIP）…")
                 act_zip.triggered.connect(lambda: self._aimg_save_archive_zip(_tno))
-        self._ai_sum_menu(menu)          # AI要約（使う設定の時だけ）
+        self._ai_sum_menu(menu, res_no)  # AI（使う設定の時だけ）
         return menu
 
     def _aimg_save_archive_zip(self, no: int):

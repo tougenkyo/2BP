@@ -1479,6 +1479,7 @@ class PostDialog(QDialog):
     scroll_after_post = Signal()        # 投稿成功後に最下部スクロール要求
     activate_tab      = Signal(int)     # タイトルバークリック → 対応タブをアクティブ化
     _aimg_limits_ready = Signal(object) # あいもげの保持期間の上限が届いた（BG→UI）
+    _typo_done = Signal(object)         # AI の誤字チェックの結果（BG→UI。dict）
 
     def _is_aimg_board(self) -> bool:
         try:
@@ -1804,6 +1805,7 @@ class PostDialog(QDialog):
         self._url_attach_done.connect(self._on_url_attach_done)
         self._on_success = on_success
         self._result_signal.connect(self._on_result)
+        self._typo_done.connect(self._on_typo_done)
         self._post_checking.connect(self._on_post_checking)
         self._check_popup = None     # 「確かめています…」の表示
         self.setAcceptDrops(True)  # D&Dを有効化
@@ -1891,6 +1893,15 @@ class PostDialog(QDialog):
         self._btn_post.setAutoDefault(False)
         self._btn_post.clicked.connect(self._post)
         sub_lay.addWidget(self._btn_post)
+        # AI の誤字チェック（設定［AI］で使う時だけ出す。本文だけを Gemini に送る）
+        self._btn_typo = QPushButton("誤字チェック(AI)")
+        self._btn_typo.setAutoDefault(False)
+        self._btn_typo.setDefault(False)
+        self._btn_typo.setToolTip("コメントの誤字・脱字を Gemini に調べてもらいます"
+                                  "（本文だけを送ります。直すかどうかは結果を見て決められます）")
+        self._btn_typo.clicked.connect(self._typo_check)
+        self._btn_typo.setVisible(bool(getattr(settings, "ai_summary_enabled", False)))
+        sub_lay.addWidget(self._btn_typo)
         sub_lay.addStretch()
         form.addRow("題名", sub_lay)
         self._aimg_adjust_fields(is_new_thread, form)
@@ -3295,6 +3306,105 @@ document.addEventListener('keydown',function(e){{
                     event.acceptProposedAction()
                     return
         event.ignore()
+
+    # ── AI の誤字チェック（futaba2b_ai.typo_check。本文だけを送る・直すかは利用者が決める） ──
+    def _typo_check(self):
+        import futaba2b_ai as _ai
+        if getattr(self, "_typo_busy", False):
+            return
+        src = self._comment.toPlainText()
+        if not src.strip():
+            QMessageBox.information(self, "誤字チェック", "コメントが空です。")
+            return
+        key = _ai.load_key()
+        if not key:
+            QMessageBox.information(self, "誤字チェック",
+                                    "Gemini の API キーがまだありません。\n"
+                                    "設定 →［AI］タブで、Google AI Studio で作った API キーを入れてください。")
+            return
+        model = (getattr(self._settings, "ai_gemini_model", "") or _ai.DEFAULT_MODEL).strip()
+        self._typo_busy = True
+        self._typo_src = src
+        self._btn_typo.setEnabled(False)
+        self._btn_typo.setText("調べています…")
+        import weakref as _wr
+        ref = _wr.ref(self)
+        print(f"[AI] 誤字チェック: {len(src)}字 model={model}")
+
+        def _run():
+            try:
+                res = dict(_ai.typo_check(src, key, model), ok=True)
+                print(f"[AI] 誤字チェック: {res['sec']}秒 直す所 {len(res['points'])}件")
+            except _ai.AiError as e:
+                res = {"ok": False, "error": str(e)}
+                print(f"[AI] 誤字チェックできません: {e}")
+            except Exception as e:
+                res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                print(f"[AI] 誤字チェックできません: {type(e).__name__}: {e}")
+            d = ref()
+            if d is not None:
+                try:
+                    d._typo_done.emit(res)
+                except RuntimeError:
+                    pass                    # 窓はもう閉じられた
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_typo_done(self, res):
+        self._typo_busy = False
+        try:
+            self._btn_typo.setEnabled(True)
+            self._btn_typo.setText("誤字チェック(AI)")
+        except RuntimeError:
+            return
+        if not res.get("ok"):
+            QMessageBox.warning(self, "誤字チェック", res.get("error") or "調べられませんでした")
+            return
+        if not res.get("changed"):
+            QMessageBox.information(self, "誤字チェック", "直す所は見つかりませんでした。")
+            return
+        src = getattr(self, "_typo_src", "")
+        if self._comment.toPlainText() != src:
+            QMessageBox.information(self, "誤字チェック",
+                                    "調べている間にコメントが書き換えられたので、結果は当てはめません。\n"
+                                    "もう一度［誤字チェック(AI)］を押してください。")
+            return
+        if self._typo_result_dialog(src, res):
+            # 元に戻せるよう、全体を選んで差し替える（Ctrl+Z で戻る）
+            cur = self._comment.textCursor()
+            cur.beginEditBlock()
+            cur.select(cur.SelectionType.Document)
+            cur.insertText(res["corrected"])
+            cur.endEditBlock()
+            self._comment.setTextCursor(cur)
+
+    def _typo_result_dialog(self, src: str, res: dict) -> bool:
+        """直した所を見せて、当てはめるか聞く（当てはめるなら True）"""
+        import futaba2b_ai as _ai
+        from PySide6.QtWidgets import QTextBrowser
+        dlg = QDialog(self)
+        dlg.setWindowTitle("誤字チェックの結果")
+        dlg.resize(560, 460)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(f"直す所が {len(res['points']) or 1} か所見つかりました。"
+                             "（赤の取り消し線が元の字、緑が直した字）"))
+        tb = QTextBrowser()
+        pts = "".join(f"<li>{_ai._esc(p)}</li>" for p in res["points"])
+        tb.setHtml(('<div style="font-size:15px">' + _ai.diff_html(src, res["corrected"]) + '</div>'
+                    + (f'<hr><ul style="color:#555">{pts}</ul>' if pts else "")))
+        lay.addWidget(tb, 1)
+        _n = QLabel("※ AI の直しは間違えることがあります。確かめてから使ってください（当てはめた後も Ctrl+Z で戻せます）。")
+        _n.setWordWrap(True)
+        _n.setStyleSheet("color: gray; font-size: 8pt;")
+        lay.addWidget(_n)
+        bb = QDialogButtonBox()
+        b_ok = bb.addButton("この文にする", QDialogButtonBox.ButtonRole.AcceptRole)
+        bb.addButton("やめる", QDialogButtonBox.ButtonRole.RejectRole)
+        b_ok.setAutoDefault(False)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        self._typo_dlg = dlg               # 試験から触れるように
+        return dlg.exec() == QDialog.DialogCode.Accepted
 
     def _post(self):
         # 送信中の再実行を弾く（二重投稿防止）。
@@ -7016,9 +7126,9 @@ class AppSettingsDialog(QDialog):
         nb.addTab(_scroll(self._build_aimg_tab()), "あいもげ")
 
         # ══════════════════════════════════════════════════════════════════
-        # Tab: AI要約（Gemini。既定は使わない）
+        # Tab: AI（Gemini。要約・質問・レスの意味・誤字チェック。既定は使わない）
         # ══════════════════════════════════════════════════════════════════
-        nb.addTab(_scroll(self._build_ai_tab()), "AI要約")
+        nb.addTab(_scroll(self._build_ai_tab()), "AI")
 
         # ══════════════════════════════════════════════════════════════════
         # Tab: ショートカット
@@ -7351,16 +7461,23 @@ class AppSettingsDialog(QDialog):
         return w
 
     def _build_ai_tab(self) -> QWidget:
-        """AI要約のタブ: 使う・API キー・AI の種類・長さ（futaba2b_ai）"""
+        """AI のタブ: 使う・API キー・AI の種類・長さ（futaba2b_ai）"""
         import futaba2b_ai as _ai
         w = QWidget(); f = QVBoxLayout(w)
-        self._ai_enabled = QCheckBox("AI要約を使う（スレの右クリックに「このスレをAIで要約する」を出す）")
+        self._ai_enabled = QCheckBox("AI を使う（スレの要約・未読分の要約・スレへの質問・レスの意味・書き込みの誤字チェック）")
         f.addWidget(self._ai_enabled)
+        _uses = QLabel(
+            "・スレの右クリック: 「このスレをAIで要約する」「未読分をAIで要約する」「AIに質問する」"
+            "「No.○ の意味をAIに聞く」\n"
+            "・書き込みの窓: ［誤字チェック(AI)］ボタン")
+        _uses.setWordWrap(True)
+        f.addWidget(_uses)
         _warn = QLabel(
-            "※ 使うと、要約を頼んだスレの本文が Google の Gemini に送られます"
-            "（NG・削除したレスは送りません。画像・ID・IP も送りません）。\n"
+            "※ 使うと、頼んだスレの本文（質問・レスの意味では関係するレス）が Google の Gemini に送られます"
+            "（NG・削除したレスは送りません。画像・ID・IP も送りません）。"
+            "誤字チェックでは、書き込みの本文だけを送ります。\n"
             "※ Gemini の無料枠では、送った内容が Google の製品の改善に使われることがあります。\n"
-            "※ 要約は、右クリックで頼んだ時だけ作ります（勝手には送りません）。")
+            "※ どれも、頼んだ時だけ送ります（勝手には送りません）。")
         _warn.setWordWrap(True)
         _warn.setStyleSheet("color: #cc1105;")
         f.addWidget(_warn)
