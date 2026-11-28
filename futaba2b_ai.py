@@ -805,6 +805,15 @@ def idx_map(thread) -> dict:
 # 「- 117〜152：」の頭の範囲と、文中の [12]
 _RANGE_RE = re.compile(r"^(\s*(?:[-・*]\s*)?)(\d{1,4})(\s*[〜~～－\-]\s*)(\d{1,4})(?=\s*[：:])")
 _REF_RE = re.compile(r"\[(\d{1,4})\]")
+_NOW_RE = re.compile(r"^(\s*)(今の話題)(?=\s*[：:])")
+
+
+def _now_link(imap: dict, page: bool) -> str:
+    """「今の話題」を押すとスレの一番下へ（窓では最後のレスへ）"""
+    if page:
+        return ('<a href="#" class="ai-sum-r ai-sum-now" style="color:inherit;text-decoration:underline" '
+                'onclick="window.scrollTo(0,document.documentElement.scrollHeight);return false;">今の話題</a>')
+    return f'<a href="res:{imap[max(imap)]}">今の話題</a>'
 
 
 def _num_link(s: str, imap: dict, page: bool) -> str:
@@ -819,7 +828,8 @@ def _num_link(s: str, imap: dict, page: bool) -> str:
 
 
 def linkify(text: str, imap: Optional[dict], page: bool = False) -> str:
-    """AI の文をエスケープし、レス番号（「- 117〜152：」の範囲と [12]）をそのレスへのリンクにする"""
+    """AI の文をエスケープし、レス番号（「- 117〜152：」の範囲と [12]）をそのレスへのリンクにする。
+    「今の話題：」の「今の話題」は、押すとスレの一番下へ移るリンクにする（窓では最後のレスへ）"""
     lines = _esc(text).split("\n")
     if not imap:
         return "<br>".join(lines)
@@ -831,6 +841,9 @@ def linkify(text: str, imap: Optional[dict], page: bool = False) -> str:
         if m:
             ln = (m.group(1) + _num_link(m.group(2), imap, page) + m.group(3)
                   + _num_link(m.group(4), imap, page) + ln[m.end():])
+        m = _NOW_RE.match(ln)
+        if m:
+            ln = m.group(1) + _now_link(imap, page) + ln[m.end():]
         out.append(ln)
     return "<br>".join(out)
 
