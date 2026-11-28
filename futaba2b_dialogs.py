@@ -7358,8 +7358,8 @@ class AppSettingsDialog(QDialog):
         # あいもげ
         _s0 = self._settings
         self._aimg_show_tags.setChecked(bool(getattr(_s0, "aimg_show_tags", True)))
-        self._aimg_show_ai_title.setChecked(bool(getattr(_s0, "aimg_show_ai_title", True)))
-        self._aimg_show_ai_summary.setChecked(bool(getattr(_s0, "aimg_show_ai_summary", True)))
+        self._aimg_show_ai_title.setChecked(bool(getattr(_s0, "aimg_show_ai_title", False)))
+        self._aimg_show_ai_summary.setChecked(bool(getattr(_s0, "aimg_show_ai_summary", False)))
         self._aimg_banner_hidden.setChecked(bool(getattr(_s0, "aimg_banner_hidden", False)))
         self._aimg_thread_banner_hidden.setChecked(bool(getattr(_s0, "aimg_thread_banner_hidden", False)))
         self._aimg_banner_bottom.setChecked(bool(getattr(_s0, "aimg_banner_bottom", False)))

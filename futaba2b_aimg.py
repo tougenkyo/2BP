@@ -595,9 +595,10 @@ def tag_names(d: dict) -> list:
 def ai_show_flags(settings) -> tuple:
     """設定［あいもげ］で、スレ本文の下に出す物（タグ, AIのタイトル, AIの要約）。
     あいもげの全部の板で共通（v0.9.592 から。それまでは板ごとの設定だった）。読めなければ全部出す"""
+    # 既定はタグだけ出す（v0.9.593 から。AIのタイトル・要約は既定で出さない）
     return (bool(getattr(settings, "aimg_show_tags", True)),
-            bool(getattr(settings, "aimg_show_ai_title", True)),
-            bool(getattr(settings, "aimg_show_ai_summary", True)))
+            bool(getattr(settings, "aimg_show_ai_title", False)),
+            bool(getattr(settings, "aimg_show_ai_summary", False)))
 
 
 def _ai_lines_html(data: dict, show=(True, True, True)) -> str:
@@ -617,8 +618,15 @@ def _ai_lines_html(data: dict, show=(True, True, True)) -> str:
             lines.append(f"【{label}】" + t)
     if not lines:
         return ""
-    body = "<br>".join(_html.escape(l).replace("\n", "<br>") for l in lines)
-    return f'<font color="#8a8fb0">{body}</font>'
+    # 1行ずつ別の <font> にして <br> でつなぐ。<font> の中に <br> を入れると、スレを描く所
+    # （futaba2b_html._comment_html）が中の文字だけを取り出すので、改行も色も落ちて
+    # 「【タグ】ゲーム【AIのタイトル】…」と1行につながっていた（v0.9.592 まで）
+    rows = []
+    for l in lines:
+        for sub in l.split("\n"):
+            if sub.strip():
+                rows.append(f'<font color="#8a8fb0">{_html.escape(sub)}</font>')
+    return "<br>".join(rows)
 
 
 def build_thread_html(data: dict, board, no: int, now: float,
@@ -655,7 +663,8 @@ def build_thread_html(data: dict, board, no: int, now: float,
     _bq = body_to_blockquote(op.get("body", ""), _extra_lines(op))
     _ai = _ai_lines_html(data, show)
     if _ai:
-        _bq = _bq[:-len("</blockquote>")] + "<br>" + _ai + "</blockquote>"
+        # 本文との間は1行あける
+        _bq = _bq[:-len("</blockquote>")] + "<br><br>" + _ai + "</blockquote>"
     out.append(_bq)
     if exp and not data.get("isPermanent"):
         out.append(f'<span class="cntd" id="contdisp">{_html.escape(_expiry_text(exp, now))}</span>')

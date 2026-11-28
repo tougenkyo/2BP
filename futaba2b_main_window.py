@@ -6169,7 +6169,7 @@ class MainWindow(QMainWindow):
         # あいもげの設定（あいもげの全部の板で共通）。OK の後に変わった物だけ反映する
         _keys = ("aimg_show_tags", "aimg_show_ai_title", "aimg_show_ai_summary",
                  "aimg_banner_hidden", "aimg_thread_banner_hidden", "aimg_banner_bottom")
-        _before = {k: bool(getattr(s, k, k.startswith("aimg_show"))) for k in _keys}
+        _before = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         dlg = AppSettingsDialog(s, on_apply=self._on_settings_applied,
                                 parent=self, aimg=self._aimg_settings_hooks())
         if tab_name:
@@ -6179,7 +6179,7 @@ class MainWindow(QMainWindow):
                     if nb.tabText(i) == tab_name:
                         nb.setCurrentIndex(i); break
         dlg.exec()
-        _after = {k: bool(getattr(s, k, k.startswith("aimg_show"))) for k in _keys}
+        _after = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         if _after != _before:
             self._apply_aimg_settings(_before, _after)
 

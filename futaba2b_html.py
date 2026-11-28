@@ -2140,6 +2140,9 @@ def _comment_html(raw_html: str, _uploaders: list = None,
             color = (child.get("color") or "").lower()
             if "ff0000" in color:
                 parts.append(f'<span class="del">{_e(child.get_text())}</span>')
+            elif "8a8fb0" in color:
+                # あいもげの薄い色の文字（スレ本文の下のタグ・AI の行、ふりがな、クイズの成績）
+                parts.append(f'<span class="aimg-sub" style="color:#8a8fb0">{_e(child.get_text())}</span>')
             elif "789922" in color:
                 for line in child.get_text().splitlines(keepends=True):
                     m_q  = _QT_NO_RE.match(line.strip())
