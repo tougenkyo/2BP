@@ -6071,10 +6071,13 @@ class AppSettingsDialog(QDialog):
     """全板共通設定ダイアログ
     タブ: スレッド / カタログ・レス・投稿 / ログ保存 / アップローダー / 画像保存 / 棒読みちゃん
     """
-    def __init__(self, settings: AppSettings, on_apply=None, parent=None):
+    def __init__(self, settings: AppSettings, on_apply=None, parent=None, aimg=None):
+        """aimg: 「あいもげ」タブのボタンから呼ぶ所（MainWindow が渡す。無ければボタンは出さない）
+          authorize(slug), revoke(), announce(), auth_text(slug) → (文字, 許可済みか), slug"""
         super().__init__(parent)
         self.setWindowTitle("2BPの設定"); self.resize(780, 680)
         self._settings = settings; self._on_apply = on_apply
+        self._aimg = aimg
         self._build(); self._load()
 
     # ──────────────────────────────────────────────────────────────────────
@@ -7003,6 +7006,11 @@ class AppSettingsDialog(QDialog):
         nb.addTab(_w_ap, "その他")
 
         # ══════════════════════════════════════════════════════════════════
+        # Tab: あいもげ（あいもげの全部の板で共通。v0.9.592 で板設定から移した）
+        # ══════════════════════════════════════════════════════════════════
+        nb.addTab(_scroll(self._build_aimg_tab()), "あいもげ")
+
+        # ══════════════════════════════════════════════════════════════════
         # Tab: ショートカット
         # ══════════════════════════════════════════════════════════════════
         w_sc = QWidget(); f_sc = QVBoxLayout(w_sc)
@@ -7286,7 +7294,76 @@ class AppSettingsDialog(QDialog):
             return
         self._mg_table.removeRow(row)
 
+    def _build_aimg_tab(self) -> QWidget:
+        """あいもげのタブ（あいもげの全部の板で共通）: スレ本文の下に出す物・支援バナー・許可と告知"""
+        a = self._aimg
+        w = QWidget(); f = QVBoxLayout(w)
+        g_ai = QGroupBox("スレの本文の下に出す物"); f.addWidget(g_ai)
+        al = QVBoxLayout(g_ai)
+        self._aimg_show_tags = QCheckBox("【タグ】（スレに付いたタグ）")
+        self._aimg_show_ai_title = QCheckBox("【AIのタイトル】")
+        self._aimg_show_ai_summary = QCheckBox("【AIの要約】")
+        for c in (self._aimg_show_tags, self._aimg_show_ai_title, self._aimg_show_ai_summary):
+            al.addWidget(c)
+        _n = QLabel("※ スレ本文の下に薄い色で出します。変えると、開いているあいもげのスレを読み直します。\n"
+                    "　出さない物は、NGワード・スレ内の検索の対象にもなりません")
+        _n.setWordWrap(True); _n.setStyleSheet("color: gray; font-size: 8pt;")
+        al.addWidget(_n)
+
+        g_ban = QGroupBox("支援バナー"); f.addWidget(g_ban)
+        bl = QVBoxLayout(g_ban)
+        self._aimg_banner_hidden = QCheckBox("カタログの支援バナーを隠す")
+        self._aimg_thread_banner_hidden = QCheckBox("スレの支援バナーを隠す")
+        self._aimg_banner_bottom = QCheckBox("支援バナーを下に出す（カタログとスレの一番下に）")
+        for c in (self._aimg_banner_hidden, self._aimg_thread_banner_hidden, self._aimg_banner_bottom):
+            bl.addWidget(c)
+
+        if a is not None:
+            g_auth = QGroupBox("書き込みの許可・告知"); f.addWidget(g_auth)
+            gl = QVBoxLayout(g_auth)
+            self._aimg_auth_lbl = QLabel("")
+            self._aimg_auth_lbl.setWordWrap(True)
+            gl.addWidget(self._aimg_auth_lbl)
+            row = QHBoxLayout()
+            b_auth = QPushButton("書き込みを許可する（ブラウザ）…")
+            b_rev = QPushButton("許可を解除する…")
+            b_ann = QPushButton("告知を読む…")
+            for b in (b_auth, b_rev, b_ann):
+                b.setAutoDefault(False)
+                row.addWidget(b)
+            row.addStretch()
+            gl.addLayout(row)
+            b_auth.clicked.connect(lambda: (a["authorize"](a.get("slug") or "aimg"), self._aimg_refresh_auth()))
+            b_rev.clicked.connect(lambda: (a["revoke"](), QTimer.singleShot(1500, self._aimg_refresh_auth)))
+            b_ann.clicked.connect(lambda: a["announce"]())
+            self._aimg_btn_revoke = b_rev
+        f.addStretch()
+        return w
+
+    def _aimg_refresh_auth(self):
+        a = self._aimg
+        if a is None:
+            return
+        try:
+            txt, ok = a["auth_text"](a.get("slug") or "aimg")
+        except Exception as e:
+            txt, ok = f"許可の状態を読めません: {e}", False
+        try:
+            self._aimg_auth_lbl.setText(txt)
+            self._aimg_btn_revoke.setEnabled(bool(ok))
+        except RuntimeError:
+            pass                    # 窓はもう閉じられた
+
     def _load(self):
+        # あいもげ
+        _s0 = self._settings
+        self._aimg_show_tags.setChecked(bool(getattr(_s0, "aimg_show_tags", True)))
+        self._aimg_show_ai_title.setChecked(bool(getattr(_s0, "aimg_show_ai_title", True)))
+        self._aimg_show_ai_summary.setChecked(bool(getattr(_s0, "aimg_show_ai_summary", True)))
+        self._aimg_banner_hidden.setChecked(bool(getattr(_s0, "aimg_banner_hidden", False)))
+        self._aimg_thread_banner_hidden.setChecked(bool(getattr(_s0, "aimg_thread_banner_hidden", False)))
+        self._aimg_banner_bottom.setChecked(bool(getattr(_s0, "aimg_banner_bottom", False)))
+        self._aimg_refresh_auth()
         s = self._settings
 
         # スレッド
@@ -7497,6 +7574,14 @@ class AppSettingsDialog(QDialog):
     # ──────────────────────────────────────────────────────────────────────
     def _ok(self):
         s = self._settings
+
+        # あいもげ（あいもげの全部の板で共通。描き直し・読み直しは MainWindow._open_settings が行う）
+        s.aimg_show_tags          = self._aimg_show_tags.isChecked()
+        s.aimg_show_ai_title      = self._aimg_show_ai_title.isChecked()
+        s.aimg_show_ai_summary    = self._aimg_show_ai_summary.isChecked()
+        s.aimg_banner_hidden      = self._aimg_banner_hidden.isChecked()
+        s.aimg_thread_banner_hidden = self._aimg_thread_banner_hidden.isChecked()
+        s.aimg_banner_bottom      = self._aimg_banner_bottom.isChecked()
 
         # スレッド
         s.pin_after_post          = self._pin_after_post.isChecked()
@@ -8212,17 +8297,12 @@ class BoardSettingsDialog(QDialog):
     """板ごとの設定ダイアログ（カタログ・自動更新・スタイル）"""
 
     def __init__(self, board_settings: BoardSettings, display_name: str,
-                 on_apply=None, parent=None, aimg=None):
-        """aimg: あいもげの板の時だけ渡す（「あいもげ」タブを出す）。中身は
-          slug, is_mix, banner_hidden, thread_banner_hidden, banner_bottom（今の値）,
-          apply_banners(dict)（OK の時に呼ぶ）, authorize(slug), revoke(), announce(),
-          auth_text(slug) → 許可の状態の文字"""
+                 on_apply=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"{display_name}の設定")
         self.resize(600, 560)
         self._bs = board_settings
         self._on_apply = on_apply
-        self._aimg = aimg
         self._build()
         self._load()
 
@@ -8446,104 +8526,15 @@ class BoardSettingsDialog(QDialog):
 
         f3.addStretch(); nb.addTab(_scroll(w3), "スタイル")
 
-        # ══════════════════════════════════════════════════════════════════
-        # Tab4: あいもげ（あいもげの板の時だけ）
-        # ══════════════════════════════════════════════════════════════════
-        if self._aimg is not None:
-            nb.addTab(_scroll(self._build_aimg_tab()), "あいもげ")
-
         # ── OK / Cancel ────────────────────────────────────────────────────
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self._ok); btns.rejected.connect(self.reject)
         lay.addWidget(btns)
 
-    def _build_aimg_tab(self) -> QWidget:
-        """あいもげのタブ: スレ本文の下に出す物（この板）・支援バナー（あいもげ共通）・許可と告知"""
-        a = self._aimg
-        w = QWidget(); f = QVBoxLayout(w)
-        g_ai = QGroupBox("スレの本文の下に出す物（あいもげの全部の板）" if a.get("is_mix")
-                         else "スレの本文の下に出す物（この板）"); f.addWidget(g_ai)
-        al = QVBoxLayout(g_ai)
-        self._aimg_show_tags = QCheckBox("【タグ】（スレに付いたタグ）")
-        self._aimg_show_ai_title = QCheckBox("【AIのタイトル】")
-        self._aimg_show_ai_summary = QCheckBox("【AIの要約】")
-        for c in (self._aimg_show_tags, self._aimg_show_ai_title, self._aimg_show_ai_summary):
-            al.addWidget(c)
-        _n = QLabel("※ スレ本文の下に薄い色で出します。変えると、開いているこの板のスレを読み直します。\n"
-                    "　出さない物は、NGワード・スレ内の検索の対象にもなりません")
-        _n.setWordWrap(True); _n.setStyleSheet("color: gray; font-size: 8pt;")
-        al.addWidget(_n)
-        if a.get("is_mix"):
-            # 総合の中のスレは色々な板のスレなので、ここで変えた時はあいもげの全部の板に当てる
-            # （v0.9.590 までは押せず、総合から開くと変えられなかった）
-            _m = QLabel("総合（全板）で変えると、あいもげの全部の板に当てます。\n"
-                        "板ごとに変えたい時は、その板（またはその板のスレのタブ）で板設定を開いてください")
-            _m.setWordWrap(True)
-            _m.setStyleSheet("color: gray; font-size: 8pt;")
-            al.addWidget(_m)
-
-        g_ban = QGroupBox("支援バナー（あいもげの全部の板で共通）"); f.addWidget(g_ban)
-        bl = QVBoxLayout(g_ban)
-        self._aimg_banner_hidden = QCheckBox("カタログの支援バナーを隠す")
-        self._aimg_thread_banner_hidden = QCheckBox("スレの支援バナーを隠す")
-        self._aimg_banner_bottom = QCheckBox("支援バナーを下に出す（カタログとスレの一番下に）")
-        for c in (self._aimg_banner_hidden, self._aimg_thread_banner_hidden, self._aimg_banner_bottom):
-            bl.addWidget(c)
-
-        g_auth = QGroupBox("書き込みの許可・告知"); f.addWidget(g_auth)
-        gl = QVBoxLayout(g_auth)
-        self._aimg_auth_lbl = QLabel("")
-        self._aimg_auth_lbl.setWordWrap(True)
-        gl.addWidget(self._aimg_auth_lbl)
-        row = QHBoxLayout()
-        b_auth = QPushButton("書き込みを許可する（ブラウザ）…")
-        b_rev = QPushButton("許可を解除する…")
-        b_ann = QPushButton("告知を読む…")
-        for b in (b_auth, b_rev, b_ann):
-            b.setAutoDefault(False)
-            row.addWidget(b)
-        row.addStretch()
-        gl.addLayout(row)
-        b_auth.clicked.connect(lambda: (a["authorize"](a.get("slug") or "aimg"), self._aimg_refresh_auth()))
-        b_rev.clicked.connect(lambda: (a["revoke"](), QTimer.singleShot(1500, self._aimg_refresh_auth)))
-        b_ann.clicked.connect(lambda: a["announce"]())
-        self._aimg_btn_revoke = b_rev
-        f.addStretch()
-        return w
-
-    def _aimg_refresh_auth(self):
-        a = self._aimg or {}
-        try:
-            txt, ok = a["auth_text"](a.get("slug") or "aimg")
-        except Exception as e:
-            txt, ok = f"許可の状態を読めません: {e}", False
-        try:
-            self._aimg_auth_lbl.setText(txt)
-            self._aimg_btn_revoke.setEnabled(bool(ok))
-        except RuntimeError:
-            pass                    # 窓はもう閉じられた
-
     # ──────────────────────────────────────────────────────────────────────────
     def _load(self):
         bs = self._bs
-
-        # あいもげ
-        if self._aimg is not None:
-            a = self._aimg
-            if a.get("is_mix") and a.get("ai_all"):
-                _t, _ti, _s = a["ai_all"]          # 総合: どこかの板で出していればチェック
-            else:
-                _t = getattr(bs, "aimg_show_tags", True)
-                _ti = getattr(bs, "aimg_show_ai_title", True)
-                _s = getattr(bs, "aimg_show_ai_summary", True)
-            self._aimg_show_tags.setChecked(bool(_t))
-            self._aimg_show_ai_title.setChecked(bool(_ti))
-            self._aimg_show_ai_summary.setChecked(bool(_s))
-            self._aimg_banner_hidden.setChecked(bool(a.get("banner_hidden")))
-            self._aimg_thread_banner_hidden.setChecked(bool(a.get("thread_banner_hidden")))
-            self._aimg_banner_bottom.setChecked(bool(a.get("banner_bottom")))
-            self._aimg_refresh_auth()
 
         # カタログ
         self._cat_cols.setValue(bs.cat_cols)
@@ -8640,25 +8631,8 @@ class BoardSettingsDialog(QDialog):
         # 自動登録
         bs.auto_add_to_ar            = self._bd_auto_add_ar.isChecked()
         bs.auto_add_catalog_to_ar    = self._bd_auto_add_catalog_ar.isChecked()
-        # あいもげ（タグ・AI はこの板。総合ではあいもげの全部の板に当てる）
-        _ai_all = None
-        if self._aimg is not None:
-            _vals = (self._aimg_show_tags.isChecked(), self._aimg_show_ai_title.isChecked(),
-                     self._aimg_show_ai_summary.isChecked())
-            if self._aimg.get("is_mix"):
-                _ai_all = _vals
-            else:
-                bs.aimg_show_tags, bs.aimg_show_ai_title, bs.aimg_show_ai_summary = _vals
 
         bs.save()
-        if self._aimg is not None and self._aimg.get("apply_banners"):
-            # 支援バナーはあいもげ共通の設定（設定メニューの時と同じ切り替えを通す）
-            self._aimg["apply_banners"]({
-                "banner_hidden": self._aimg_banner_hidden.isChecked(),
-                "thread_banner_hidden": self._aimg_thread_banner_hidden.isChecked(),
-                "banner_bottom": self._aimg_banner_bottom.isChecked()})
-        if _ai_all is not None and self._aimg.get("apply_ai_all"):
-            self._aimg["apply_ai_all"](_ai_all)
         if self._on_apply: self._on_apply(bs)
         self.accept()
 

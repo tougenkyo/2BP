@@ -592,16 +592,12 @@ def tag_names(d: dict) -> list:
             if isinstance(g, dict) and isinstance(g.get("name"), str) and g.get("name")]
 
 
-def _ai_show_flags(board) -> tuple:
-    """板の設定で、スレ本文の下に出す物（タグ, AIのタイトル, AIの要約）。読めなければ全部出す"""
-    try:
-        from futaba2b_settings import get_board_settings
-        bs = get_board_settings(board.base_url)
-        return (bool(getattr(bs, "aimg_show_tags", True)),
-                bool(getattr(bs, "aimg_show_ai_title", True)),
-                bool(getattr(bs, "aimg_show_ai_summary", True)))
-    except Exception:
-        return (True, True, True)
+def ai_show_flags(settings) -> tuple:
+    """設定［あいもげ］で、スレ本文の下に出す物（タグ, AIのタイトル, AIの要約）。
+    あいもげの全部の板で共通（v0.9.592 から。それまでは板ごとの設定だった）。読めなければ全部出す"""
+    return (bool(getattr(settings, "aimg_show_tags", True)),
+            bool(getattr(settings, "aimg_show_ai_title", True)),
+            bool(getattr(settings, "aimg_show_ai_summary", True)))
 
 
 def _ai_lines_html(data: dict, show=(True, True, True)) -> str:
@@ -626,7 +622,7 @@ def _ai_lines_html(data: dict, show=(True, True, True)) -> str:
 
 
 def build_thread_html(data: dict, board, no: int, now: float,
-                      old_html: str = "") -> str:
+                      old_html: str = "", show=(True, True, True)) -> str:
     """GET /thread の JSON → ふたばのスレの htm と同じ形の文字。
 
     old_html（前回作った物）にあって今回の一覧から消えたレスは、
@@ -657,7 +653,7 @@ def build_thread_html(data: dict, board, no: int, now: float,
     out.append(_media_html(op, slug, _OP_THUMB_MAX))
     out.append(_info_html(op, no, show_id))
     _bq = body_to_blockquote(op.get("body", ""), _extra_lines(op))
-    _ai = _ai_lines_html(data, _ai_show_flags(board))
+    _ai = _ai_lines_html(data, show)
     if _ai:
         _bq = _bq[:-len("</blockquote>")] + "<br>" + _ai + "</blockquote>"
     out.append(_bq)
@@ -1391,7 +1387,8 @@ def fetch_thread(fetcher, board, no: int):
         print(f"[AIMG] 前スレ・次スレ: {e}")
     _remember_recent(uid, posts, data, now, r)
     old = fetcher._load_thread_cache(url) or ""
-    html = build_thread_html(data, board, no, now, old_html=old)
+    html = build_thread_html(data, board, no, now, old_html=old,
+                             show=ai_show_flags(getattr(fetcher, "_settings", None)))
     fetcher._save_thread_cache(url, html)
     fetcher._clear_diff_sidecar(url)
     index_refs(slug, html)

@@ -6165,8 +6165,13 @@ class MainWindow(QMainWindow):
                 f"お気に入りに追加: {self._board_display_name(board.name, board.url)}")
 
     def _open_settings(self, tab_name: str = ""):
-        dlg = AppSettingsDialog(self._settings, on_apply=self._on_settings_applied,
-                                parent=self)
+        s = self._settings
+        # あいもげの設定（あいもげの全部の板で共通）。OK の後に変わった物だけ反映する
+        _keys = ("aimg_show_tags", "aimg_show_ai_title", "aimg_show_ai_summary",
+                 "aimg_banner_hidden", "aimg_thread_banner_hidden", "aimg_banner_bottom")
+        _before = {k: bool(getattr(s, k, k.startswith("aimg_show"))) for k in _keys}
+        dlg = AppSettingsDialog(s, on_apply=self._on_settings_applied,
+                                parent=self, aimg=self._aimg_settings_hooks())
         if tab_name:
             nb = dlg.findChild(QTabWidget)
             if nb:
@@ -6174,53 +6179,45 @@ class MainWindow(QMainWindow):
                     if nb.tabText(i) == tab_name:
                         nb.setCurrentIndex(i); break
         dlg.exec()
+        _after = {k: bool(getattr(s, k, k.startswith("aimg_show"))) for k in _keys}
+        if _after != _before:
+            self._apply_aimg_settings(_before, _after)
+
+    def _apply_aimg_settings(self, before: dict, after: dict):
+        """設定［あいもげ］を変えた後: 支援バナーは描き直し・出し入れ、タグ・AI はスレを読み直す"""
+        # 支援バナー: 設定には窓が書いた。切り替えの元（QAction）を合わせると、つないだ所が
+        # 描き直す（同じ値を設定に書き直すだけなので害はない）
+        for act, key in ((self._act_aimg_banner, "aimg_banner_hidden"),
+                         (self._act_aimg_thread_banner, "aimg_thread_banner_hidden"),
+                         (self._act_aimg_banner_bottom, "aimg_banner_bottom")):
+            if act.isChecked() != after[key]:
+                act.setChecked(after[key])
+        if any(before[k] != after[k] for k in ("aimg_show_tags", "aimg_show_ai_title", "aimg_show_ai_summary")):
+            self._reload_all_aimg_threads()
 
     def _open_board_settings(self, tab_name: str = "", board: "BoardInfo | None" = None):
-        """板の設定ダイアログを開く（カタログ・自動更新・スタイル・あいもげの板ならあいもげ）。
-        board を渡さなければ今の板"""
-        import futaba2b_aimg as _aimg
+        """板の設定ダイアログを開く（カタログ・自動更新・スタイル）。board を渡さなければ今の板。
+        あいもげの設定は全部の板で共通なので、設定の窓（_open_settings の「あいもげ」タブ）にある"""
         if board is None:
             inner = self._active_inner()
             board = inner._board if inner else self._current_board
-            # 総合（全板）の中のスレを見ている時は、そのスレの板（運営・二次元裏など）の設定。
-            # 総合の板の設定ではタグ・AI を変えられず、総合の中で開いたスレの板の設定を
-            # 開く手段が無かった（v0.9.588）
-            try:
-                _cw = inner.currentWidget() if inner else None
-                _tb = getattr(_cw, "_board", None) if isinstance(_cw, ThreadView) else None
-                if (board is not None and _tb is not None and _aimg.is_mix(board)
-                        and _aimg.is_aimg_board(_tb) and not _aimg.is_mix(_tb)):
-                    board = _tb
-            except RuntimeError:
-                pass
         if not board:
             return
         board_key = board.base_url
         display_name = self._board_display_name(board.name, board.url)
         bs = get_board_settings(board_key)
-        _ai_before = (getattr(bs, "aimg_show_tags", True), getattr(bs, "aimg_show_ai_title", True),
-                      getattr(bs, "aimg_show_ai_summary", True))
 
         def _on_apply(updated_bs):
-            if _aimg.is_aimg_board(board):
-                _ai_after = (updated_bs.aimg_show_tags, updated_bs.aimg_show_ai_title,
-                             updated_bs.aimg_show_ai_summary)
-                if _ai_after != _ai_before:
-                    self._reload_aimg_threads_of(board)
             self._on_board_settings_applied(board, updated_bs)
 
-        dlg = BoardSettingsDialog(bs, display_name, on_apply=_on_apply, parent=self,
-                                  aimg=self._aimg_settings_hooks(board) if _aimg.is_aimg_board(board) else None)
+        dlg = BoardSettingsDialog(bs, display_name, on_apply=_on_apply, parent=self)
         if tab_name:
             dlg.show_tab(tab_name)
         dlg.exec()
 
-    def _aimg_settings_hooks(self, board) -> dict:
-        """板設定の「あいもげ」タブに渡す物（今の値と、押した・OK の時に呼ぶ所）"""
-        import futaba2b_aimg as _aimg
-        slug = _aimg.slug_of(board.base_url)
-        is_mix = _aimg.is_mix(board)
-        s = self._settings
+    def _aimg_settings_hooks(self) -> dict:
+        """設定の窓の「あいもげ」タブのボタンから呼ぶ所（許可・解除・告知と、許可の状態）"""
+        slug = self._aimg_slug_now()
 
         def _auth_text(sl):
             import futaba2b_aimg_post as _ap
@@ -6233,71 +6230,20 @@ class MainWindow(QMainWindow):
             from futaba2b_dialogs import run_aimg_authorize
             run_aimg_authorize(self, self._fetcher, slug=sl)
 
-        def _apply_banners(d):
-            # 設定メニューの時と同じ切り替え（描き直し・スレのバナーの出し入れ）を通す
-            for act, key in ((self._act_aimg_banner, "banner_hidden"),
-                             (self._act_aimg_thread_banner, "thread_banner_hidden"),
-                             (self._act_aimg_banner_bottom, "banner_bottom")):
-                if act.isChecked() != bool(d.get(key)):
-                    act.setChecked(bool(d.get(key)))
-
-        def _all_slugs():
-            sl = list(_aimg.mix_slugs())
-            if "test" not in sl:
-                sl.append("test")
-            return sl
-
-        def _ai_all():
-            """総合の「あいもげ」タブに出す値: どこかの板で出していればチェック"""
-            flags = [(get_board_settings(_aimg.base_url(x)).aimg_show_tags,
-                      get_board_settings(_aimg.base_url(x)).aimg_show_ai_title,
-                      get_board_settings(_aimg.base_url(x)).aimg_show_ai_summary) for x in _all_slugs()]
-            return tuple(any(f[i] for f in flags) for i in range(3)) if flags else (True, True, True)
-
-        def _apply_ai_all(vals):
-            """総合で変えた → あいもげの全部の板に当て、変わった板の開いているスレを読み直す"""
-            for x in _all_slugs():
-                b = BoardInfo(name=_aimg.board_name(x), url=_aimg.board_url(x))
-                bsx = get_board_settings(b.base_url)
-                old = (bsx.aimg_show_tags, bsx.aimg_show_ai_title, bsx.aimg_show_ai_summary)
-                if old == tuple(vals):
-                    continue
-                bsx.aimg_show_tags, bsx.aimg_show_ai_title, bsx.aimg_show_ai_summary = vals
-                bsx.save()
-                self._reload_aimg_threads_of(b)
-
-        return {"slug": "aimg" if is_mix else slug, "is_mix": is_mix,
-                "ai_all": _ai_all() if is_mix else None, "apply_ai_all": _apply_ai_all,
-                "banner_hidden": bool(getattr(s, "aimg_banner_hidden", False)),
-                "thread_banner_hidden": bool(getattr(s, "aimg_thread_banner_hidden", False)),
-                "banner_bottom": bool(getattr(s, "aimg_banner_bottom", False)),
-                "apply_banners": _apply_banners, "authorize": _authorize,
-                "revoke": self._aimg_revoke, "announce": lambda: self._open_aimg_announcements(),
-                "auth_text": _auth_text}
+        return {"slug": slug, "authorize": _authorize, "revoke": self._aimg_revoke,
+                "announce": lambda: self._open_aimg_announcements(), "auth_text": _auth_text}
 
     def _open_aimg_settings(self):
-        """設定メニューの「あいもげの設定…」: 今の板（あいもげでなければ二次元裏）の板設定の「あいもげ」タブ"""
-        import futaba2b_aimg as _aimg
-        b = None
-        try:
-            w = self._outer_tabs.currentWidget()
-            b = getattr(w, "_board", None) or self._current_board
-        except Exception:
-            pass
-        if b is None or not _aimg.is_aimg_board(b):
-            b = BoardInfo(name=_aimg.board_name("aimg"), url=_aimg.board_url("aimg"))
-            self._open_board_settings("あいもげ", board=b)
-            return
-        # 今の板があいもげなら、ふつうの板設定と同じ決め方（総合の中のスレならそのスレの板）
-        self._open_board_settings("あいもげ")
+        """設定メニューの「あいもげの設定…」: 設定の窓の「あいもげ」タブを開く"""
+        self._open_settings("あいもげ")
 
-    def _reload_aimg_threads_of(self, board):
-        """タグ・AI の出し方を変えた → その板の開いているスレを読み直す（総合の中のスレも）"""
-        base = board.base_url
+    def _reload_all_aimg_threads(self):
+        """タグ・AI の出し方を変えた → 開いているあいもげのスレを全部読み直す（総合の中のスレも）"""
+        import futaba2b_aimg as _aimg
         for v in self._all_thread_views():
             try:
                 vb = getattr(v, "_board", None)
-                if (vb is not None and vb.base_url == base and getattr(v, "_thread_no", 0)
+                if (vb is not None and _aimg.is_aimg_board(vb) and getattr(v, "_thread_no", 0)
                         and not getattr(v, "_is_log", False)):
                     v.reload_thread()
             except RuntimeError:

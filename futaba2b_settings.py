@@ -349,10 +349,6 @@ class BoardSettings:
         self.blur_quote_level:       str  = "mid"
         self.blur_image_level:       str  = "mid"
         self.catalog_few_res_count:  int  = 5
-        # あいもげ: スレ本文の下に出す物（タグ・AIのタイトル・AIの要約）。既定は全部出す
-        self.aimg_show_tags:         bool = True
-        self.aimg_show_ai_title:     bool = True
-        self.aimg_show_ai_summary:   bool = True
 
         self._load_from_file()
         self._remove_old_file()  # 旧形式ファイルが残っていれば削除
@@ -417,9 +413,6 @@ class BoardSettings:
         self.blur_quote_level        = _lv("blur_quote_level")
         self.blur_image_level        = _lv("blur_image_level")
         self.catalog_few_res_count   = int( _g("catalog_few_res_count", 5))
-        self.aimg_show_tags          = bool(_g("aimg_show_tags", True))
-        self.aimg_show_ai_title      = bool(_g("aimg_show_ai_title", True))
-        self.aimg_show_ai_summary    = bool(_g("aimg_show_ai_summary", True))
 
     def _read_my_section(self) -> dict | None:
         """futaba2b_boards.json 内の自分のキーを返す。
@@ -505,9 +498,6 @@ class BoardSettings:
             "blur_quote_level":       self.blur_quote_level,
             "blur_image_level":       self.blur_image_level,
             "catalog_few_res_count":  self.catalog_few_res_count,
-            "aimg_show_tags":         self.aimg_show_tags,
-            "aimg_show_ai_title":     self.aimg_show_ai_title,
-            "aimg_show_ai_summary":   self.aimg_show_ai_summary,
             }
             _tmp_b = _unique_tmp(_BOARDS_FILE)
             try:
@@ -866,6 +856,10 @@ class AppSettings:
         self.aimg_banner_hidden: bool = False     # あいもげのカタログの支援バナーを隠す（既定は出す。スレの中のバナーとは別）
         self.aimg_banner_bottom: bool = False     # あいもげの支援バナーをカタログの下に出す（既定は上）
         self.aimg_thread_banner_hidden: bool = False  # あいもげのスレの中の支援バナーを隠す（既定は出す。カタログとは別）
+        # あいもげ: スレ本文の下に出す物（タグ・AIのタイトル・AIの要約）。あいもげの全部の板で共通。既定は全部出す
+        self.aimg_show_tags: bool = True
+        self.aimg_show_ai_title: bool = True
+        self.aimg_show_ai_summary: bool = True
         self.extract_popup: bool = True  # 抽出: ON=右上パネルにポップアップ表示 / OFF=スレ内を絞り込み
         self.show_post_heatmap: bool = False  # レス内右下に書き込み時間分布ヒートマップを表示
         self.sort_by_sodane: bool = False  # 返信/画像モードをそうだね数の多い順に並べる
@@ -1432,6 +1426,9 @@ class AppSettings:
             self.aimg_banner_hidden = bool(raw.get("aimg_banner_hidden", False))
             self.aimg_banner_bottom = bool(raw.get("aimg_banner_bottom", False))
             self.aimg_thread_banner_hidden = bool(raw.get("aimg_thread_banner_hidden", False))
+            self.aimg_show_tags = bool(raw.get("aimg_show_tags", True))
+            self.aimg_show_ai_title = bool(raw.get("aimg_show_ai_title", True))
+            self.aimg_show_ai_summary = bool(raw.get("aimg_show_ai_summary", True))
             # 旧キー extract_in_thread(v0.9.212のみ) からの引き継ぎ: in_thread=True → popup=False
             self.extract_popup = raw.get(
                 "extract_popup", not raw.get("extract_in_thread", False))
@@ -1683,6 +1680,9 @@ class AppSettings:
                         "aimg_banner_hidden": self.aimg_banner_hidden,
                         "aimg_banner_bottom": self.aimg_banner_bottom,
                         "aimg_thread_banner_hidden": self.aimg_thread_banner_hidden,
+                        "aimg_show_tags": self.aimg_show_tags,
+                        "aimg_show_ai_title": self.aimg_show_ai_title,
+                        "aimg_show_ai_summary": self.aimg_show_ai_summary,
                         "extract_popup":        self.extract_popup,
                         "show_post_heatmap":    self.show_post_heatmap,
                         "sort_by_sodane":       self.sort_by_sodane,
