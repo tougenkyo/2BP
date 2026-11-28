@@ -6178,12 +6178,23 @@ class MainWindow(QMainWindow):
     def _open_board_settings(self, tab_name: str = "", board: "BoardInfo | None" = None):
         """板の設定ダイアログを開く（カタログ・自動更新・スタイル・あいもげの板ならあいもげ）。
         board を渡さなければ今の板"""
+        import futaba2b_aimg as _aimg
         if board is None:
             inner = self._active_inner()
             board = inner._board if inner else self._current_board
+            # 総合（全板）の中のスレを見ている時は、そのスレの板（運営・二次元裏など）の設定。
+            # 総合の板の設定ではタグ・AI を変えられず、総合の中で開いたスレの板の設定を
+            # 開く手段が無かった（v0.9.588）
+            try:
+                _cw = inner.currentWidget() if inner else None
+                _tb = getattr(_cw, "_board", None) if isinstance(_cw, ThreadView) else None
+                if (board is not None and _tb is not None and _aimg.is_mix(board)
+                        and _aimg.is_aimg_board(_tb) and not _aimg.is_mix(_tb)):
+                    board = _tb
+            except RuntimeError:
+                pass
         if not board:
             return
-        import futaba2b_aimg as _aimg
         board_key = board.base_url
         display_name = self._board_display_name(board.name, board.url)
         bs = get_board_settings(board_key)
@@ -6249,7 +6260,10 @@ class MainWindow(QMainWindow):
             pass
         if b is None or not _aimg.is_aimg_board(b):
             b = BoardInfo(name=_aimg.board_name("aimg"), url=_aimg.board_url("aimg"))
-        self._open_board_settings("あいもげ", board=b)
+            self._open_board_settings("あいもげ", board=b)
+            return
+        # 今の板があいもげなら、ふつうの板設定と同じ決め方（総合の中のスレならそのスレの板）
+        self._open_board_settings("あいもげ")
 
     def _reload_aimg_threads_of(self, board):
         """タグ・AI の出し方を変えた → その板の開いているスレを読み直す（総合の中のスレも）"""

@@ -8476,7 +8476,9 @@ class BoardSettingsDialog(QDialog):
         if a.get("is_mix"):
             for c in (self._aimg_show_tags, self._aimg_show_ai_title, self._aimg_show_ai_summary):
                 c.setEnabled(False)
-            _m = QLabel("総合（全板）の中のスレは、そのスレの板の設定に従います")
+            _m = QLabel("総合（全板）の中のスレは、そのスレの板の設定に従います。\n"
+                        "変える時は、そのスレのタブを選んでから板設定を開いてください（そのスレの板の設定が開きます）")
+            _m.setWordWrap(True)
             _m.setStyleSheet("color: gray; font-size: 8pt;")
             al.addWidget(_m)
 
