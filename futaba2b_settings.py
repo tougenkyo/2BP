@@ -938,7 +938,8 @@ class AppSettings:
         # AI要約（Gemini。futaba2b_ai）。既定は使わない。API キーは設定ファイルではなく
         # data/ai_key.json に暗号化して置く
         self.ai_summary_enabled: bool      = False
-        self.ai_gemini_model: str          = "gemini-flash-latest"
+        self.ai_gemini_model: str          = "gemini-flash-lite-latest"   # v0.9.598 から既定は Flash-Lite
+        self.ai_model_v: int               = 2       # 2 = 既定を Flash-Lite にした後の設定（読み込みの移し替え用）
         self.ai_summary_length: int        = 1       # 0=短め 1=普通 2=詳しめ
         self.update_skip_css: bool         = True    # アップデート時にCSSを上書きしない
         self.update_skip_theme: bool       = True    # アップデート時に書き換えたtheme.jsonを上書きしない
@@ -1490,7 +1491,7 @@ class AppSettings:
                 ("img_overlay_res", False), ("img_overlay_info", False),
                 ("image_window_on_top", False), ("video_window_on_top", False),
                 ("video_volume", 80), ("video_save_panel_open", False), ("video_loop", True), ("ul_video_thumb", False),
-                ("ai_summary_enabled", False), ("ai_gemini_model", "gemini-flash-latest"),
+                ("ai_summary_enabled", False), ("ai_gemini_model", "gemini-flash-lite-latest"),
                 ("ai_summary_length", 1),
                 ("update_skip_css", True), ("update_skip_theme", True),
                 ("image_resize_use", True), ("image_resize_size", 200),
@@ -1502,6 +1503,16 @@ class AppSettings:
             ]:
                 if hasattr(self, key):
                     setattr(self, key, cfg.get(key, default))
+
+            # AI要約の種類: v0.9.595〜597 は既定の gemini-flash-latest を、選んでいなくても保存していた。
+            # 既定を Flash-Lite にした（v0.9.598）ので、その頃の既定のままの人は1回だけ移す
+            try:
+                _amv = int(cfg.get("ai_model_v", 0) or 0)
+            except (TypeError, ValueError):
+                _amv = 0
+            if _amv < 2 and (self.ai_gemini_model or "").strip() in ("", "gemini-flash-latest"):
+                self.ai_gemini_model = "gemini-flash-lite-latest"
+            self.ai_model_v = 2
 
             # delete_key: JSON に保存されていない (None) か空ならランダム生成済み値を保持
             if not self.delete_key:
@@ -1785,7 +1796,7 @@ class AppSettings:
             "img_overlay_res", "img_overlay_info",
             "image_window_on_top", "video_window_on_top",
             "video_volume", "video_save_panel_open", "video_loop", "ul_video_thumb",
-            "ai_summary_enabled", "ai_gemini_model", "ai_summary_length", "update_skip_css",
+            "ai_summary_enabled", "ai_gemini_model", "ai_summary_length", "ai_model_v", "update_skip_css",
             "update_skip_theme",
             "image_resize_use", "image_resize_size", "show_image_external",
             "disp_ikioi", "show_self_res_mark", "delete_key", "board_start_action", "url_count",

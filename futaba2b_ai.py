@@ -23,8 +23,11 @@ from pathlib import Path
 from typing import Optional
 
 API_HOST = "https://generativelanguage.googleapis.com"
-DEFAULT_MODEL = "gemini-flash-latest"       # Google が最新の Flash に向けている名前
-LITE_MODEL = "gemini-flash-lite-latest"     # 速さ優先（最新の Flash-Lite）
+# 既定は軽い Flash-Lite（v0.9.598 から）。無料枠の Flash は数十秒かかったり混雑で断られたりしたが、
+# Flash-Lite は速く、要約の中身も実用になった（利用者が 258 レスのスレで確認）
+LITE_MODEL = "gemini-flash-lite-latest"     # 速さ優先（Google が最新の Flash-Lite に向けている名前）
+FLASH_MODEL = "gemini-flash-latest"         # 丁寧（最新の Flash。遅く、混みやすい）
+DEFAULT_MODEL = LITE_MODEL
 KEY_PAGE_URL = "https://aistudio.google.com/apikey"
 AI_KEY_FILE = Path("data/ai_key.json")
 AI_CACHE_DIR = Path("data/ai_summary")
