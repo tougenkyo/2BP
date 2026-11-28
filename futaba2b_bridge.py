@@ -34,6 +34,7 @@ class ThreadBridge(QObject):
     delete_res_requested  = Signal(int, str, bool, bool)  # 記事削除 (no, pwd, onlyimg, hide)
     gallery_img_requested = Signal(int)          # 画像ギャラリー → 画像タブ
     play_video_requested  = Signal(str)          # ネイティブ動画再生
+    ul_video_thumb_requested = Signal(str)       # あぷの動画（mp4）のサムネを作ってほしい（見えた時）
     quote_text_requested  = Signal(str)          # テキスト選択引用
     ng_text_requested     = Signal(str)          # テキスト選択NG
     ng_id_requested       = Signal(str)          # IDを右クリック → そのIDをNGワードへ
@@ -176,6 +177,11 @@ class ThreadBridge(QObject):
     def playVideo(self, url: str):
         """JS からネイティブ動画再生を要求"""
         self.play_video_requested.emit(url)
+
+    @Slot(str)
+    def ulVideoThumb(self, url: str):
+        """JS: あぷの動画の「▶」の絵が見えた → サムネを作ってほしい"""
+        self.ul_video_thumb_requested.emit(url)
 
     @Slot(str)
     def quoteText(self, text: str):

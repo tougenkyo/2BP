@@ -6855,6 +6855,17 @@ class AppSettingsDialog(QDialog):
         _up_hint.setWordWrap(True)
         _upf.addRow("", _up_hint)
 
+        # ── あぷの動画のサムネ ────────────────────────────────────────
+        g_ulv = QGroupBox("うｐろだの動画のサムネ"); f7.addWidget(g_ulv)
+        _ulvl = QVBoxLayout(g_ulv)
+        self._ul_video_thumb = QCheckBox("mp4 などの動画のサムネを、動画の1コマ目から作る")
+        self._ul_video_thumb.setToolTip(
+            "スレの表示は mp4（H.264）を読めないので、うｐろだの mp4 は「▶＋拡張子」の絵になります。\n"
+            "チェックすると、画面に見えた動画だけを1本ずつ取って1コマ目をサムネにします（20MB まで）。\n"
+            "取った動画は控えに入るので、再生する時は取り直しません。webm は前から1コマ目を出しています。\n"
+            "既定は切です（動画を取るので通信が増えます）")
+        _ulvl.addWidget(self._ul_video_thumb)
+
         nb.addTab(w7, "うｐろだ")
 
         # ══════════════════════════════════════════════════════════════════
@@ -7303,6 +7314,7 @@ class AppSettingsDialog(QDialog):
         self._uploader_del_key.setText(getattr(s, "uploader_delete_key", "") or "")
         self._uploader_insert.setChecked(
             getattr(s, "uploader_insert_to_comment", True))
+        self._ul_video_thumb.setChecked(bool(getattr(s, "ul_video_thumb", False)))
         self._image_open_actual.setChecked(getattr(s, "image_open_actual_size", False))
         self._recent_closed_max.setValue(getattr(s, "recent_closed_max", 30))
         self._recent_closed_split_auto.setChecked(
@@ -7515,6 +7527,7 @@ class AppSettingsDialog(QDialog):
             self._uploader_del_key.setText(_uk)
         s.uploader_delete_key     = _uk
         s.uploader_insert_to_comment = self._uploader_insert.isChecked()
+        s.ul_video_thumb          = self._ul_video_thumb.isChecked()
         s.image_open_actual_size  = self._image_open_actual.isChecked()
         s.recent_closed_max       = self._recent_closed_max.value()
         s.recent_closed_split_auto = self._recent_closed_split_auto.isChecked()

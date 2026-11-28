@@ -160,7 +160,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.588"
+APP_VER = "0.9.589"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2026,6 +2026,273 @@ _THREAD_HOVER_ZOOM_JS = r"""(function(){
     window.addEventListener('scroll', W._hzLeave, true);
     window.addEventListener('blur', W._hzLeave, true);
 })();"""
+
+
+# あぷの動画（mp4 など）のサムネ（ページ側）。「▶＋拡張子」の絵（img.gv-ph）が画面に入りそう
+# になったら（600px 手前）、2BP にサムネを頼む（bridge.ulVideoThumb）。2BP が作り終えたら
+# window._ulvApply(url, src) で同じ動画の絵を全部差し替える（レスのポップアップの元も）。
+# 後から足された新着も見るよう、ページの変化も見張る。_inject_popup_js から毎回入れ直す。
+_UL_VTHUMB_JS = r"""(function(){
+    var W = window;
+    if (W._ulvObs) { try { W._ulvObs.disconnect(); } catch (e) {} }
+    if (W._ulvMo) { try { W._ulvMo.disconnect(); } catch (e) {} }
+    W._ulvApply = function(u, src) {
+        document.querySelectorAll('img.gv-ph[data-full]').forEach(function(im) {
+            if (im.getAttribute('data-full') !== u) return;
+            im.src = src;
+            im.classList.remove('gv-ph');
+            im.classList.remove('thumb-shown');   /* 本物の絵になったので、ぼかしの設定に従わせる */
+            im.classList.add('ulv-thumb');
+        });
+    };
+    if (!('IntersectionObserver' in W)) return;
+    var asked = W._ulvAsked || (W._ulvAsked = {});
+    var obs = new IntersectionObserver(function(ents) {
+        ents.forEach(function(en) {
+            if (!en.isIntersecting) return;
+            var t = en.target; obs.unobserve(t);
+            var u = t.getAttribute('data-full') || '';
+            if (!u || asked[u]) return;
+            asked[u] = 1;
+            if (typeof bridge !== 'undefined' && bridge && bridge.ulVideoThumb) bridge.ulVideoThumb(u);
+        });
+    }, {rootMargin: '600px 0px'});
+    W._ulvObs = obs;
+    function want(im) {
+        var u = im.getAttribute('data-full') || '';
+        return /^https?:/i.test(u) && /\.(mp4|mov|m4v)(\?|#|$)/i.test(u);
+    }
+    function scan(root) {
+        if (!root || !root.querySelectorAll) return;
+        if (root.matches && root.matches('img.gv-ph[data-full]') && want(root)) obs.observe(root);
+        root.querySelectorAll('img.gv-ph[data-full]').forEach(function(im) {
+            if (want(im)) obs.observe(im);
+        });
+    }
+    scan(document);
+    if ('MutationObserver' in W) {
+        W._ulvMo = new MutationObserver(function(muts) {
+            muts.forEach(function(m) { m.addedNodes.forEach(function(n) { if (n.nodeType === 1) scan(n); }); });
+        });
+        W._ulvMo.observe(document.body, {childList: true, subtree: true});
+    }
+})();"""
+
+
+class _UlVideoThumbs(QObject):
+    """あぷの動画（mp4 など）のサムネを、動画の1コマ目から作る係（1つだけ）。
+
+    スレの組み込みブラウザは H.264 を読めないので、あぷの mp4 は「▶＋拡張子」の絵だった。
+    動画の窓と同じ再生の部品（Qt Multimedia）は読めるので、見えない所で再生して1コマ目を
+    画像にし、縮めて data/img/_ulvthumb に置く（futaba2b_html.ul_video_thumb_file）。
+      ・頼まれるのは、ページで画面に入りそうになった動画だけ（_UL_VTHUMB_JS）
+      ・1本ずつ順に作る。後から頼まれた物（今見えている方）を先にする
+      ・大きさが MAX_BYTES を超える動画は取らない（▶の絵のまま）
+      ・取った動画は動画の控え（VideoPlayerWindow と同じ場所）に入れるので、再生する時は取り直さない
+      ・作れなかった動画は、その起動の間は頼まれても作らない
+      ・設定（うｐろだ →「mp4 などの動画のサムネを、動画の1コマ目から作る」ul_video_thumb。
+        既定は切）が切れていれば何もしない
+    """
+    MAX_BYTES = 20 * 1024 * 1024
+    FRAME_TIMEOUT_MS = 10000
+    GAP_MS = 400                  # 1本ごとに少し空ける（あぷ・ふたばへの負担を抑える）
+    _dl_done = Signal(str, str, str)   # (url, 動画の控えのパス, 失敗の理由) BG→UI
+
+    def __init__(self):
+        super().__init__()
+        from collections import deque
+        self._queue = deque()
+        self._queued = set()
+        self._failed = {}         # url → 理由
+        self._busy = False
+        self._views = []          # 頼んできたスレ（弱い参照）
+        self._fetcher = None
+        self._settings = None
+        self._player = None
+        self._sink = None
+        self._cur = ""
+        self._timer = None
+        self._dl_done.connect(self._on_downloaded)
+
+    # ── 頼まれる ──────────────────────────────────────────────────────────
+    def request(self, url: str, view, fetcher, settings) -> None:
+        import weakref
+        from futaba2b_html import ul_video_thumb_uri
+        if not url or not url.lower().startswith(("http://", "https://")):
+            return
+        self._views = [r for r in self._views if r() is not None]
+        if not any(r() is view for r in self._views):
+            self._views.append(weakref.ref(view))
+        self._fetcher, self._settings = fetcher, settings
+        uri = ul_video_thumb_uri(url)
+        if uri:
+            self._apply(url, uri)          # もう作ってある
+            return
+        if not bool(getattr(settings, "ul_video_thumb", False)):
+            return
+        if url in self._failed or url in self._queued or url == self._cur:
+            return
+        self._queue.appendleft(url)        # 今見えた物を先に
+        self._queued.add(url)
+        self._kick()
+
+    def _kick(self) -> None:
+        if self._busy or not self._queue:
+            return
+        if not bool(getattr(self._settings, "ul_video_thumb", False)):
+            self._queue.clear(); self._queued.clear()
+            return
+        url = self._queue.popleft()
+        self._queued.discard(url)
+        self._busy = True
+        self._cur = url
+        threading.Thread(target=self._download, args=(url,), daemon=True,
+                         name="2BP-ulvthumb").start()
+
+    # ── 取る（裏のスレッド）──────────────────────────────────────────────
+    def _download(self, url: str) -> None:
+        import os as _os
+        try:
+            cp = VideoPlayerWindow._cache_path(url)
+            if cp.exists() and _video_cache_valid(cp) and cp.stat().st_size > 0:
+                self._dl_done.emit(url, str(cp), "")
+                return
+            fetcher = self._fetcher
+            r = fetcher.session.get(url, timeout=(10, 120), stream=True)
+            if r.status_code != 200:
+                self._dl_done.emit(url, "", f"HTTP {r.status_code}")
+                return
+            total = int(r.headers.get("content-length") or 0)
+            if total > self.MAX_BYTES:
+                r.close()
+                self._dl_done.emit(url, "", f"大きい（{total // 1024 // 1024}MB）")
+                return
+            tmp = cp.with_name(cp.name + f".{threading.get_ident()}.thumb.part")
+            got = 0
+            try:
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        got += len(chunk)
+                        if got > self.MAX_BYTES:
+                            raise ValueError(f"大きい（{self.MAX_BYTES // 1024 // 1024}MB 超）")
+                        f.write(chunk)
+                _os.replace(tmp, cp)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            self._dl_done.emit(url, str(cp), "")
+        except Exception as e:
+            self._dl_done.emit(url, "", str(e))
+
+    # ── 1コマ目を画像にする（画面のスレッド）──────────────────────────────
+    def _on_downloaded(self, url: str, path: str, err: str) -> None:
+        if err or not path:
+            self._finish(url, err or "取れません")
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+        except ImportError:
+            self._finish(url, "再生の部品がありません")
+            return
+        self._sink = QVideoSink(self)
+        self._player = QMediaPlayer(self)
+        self._player.setVideoOutput(self._sink)       # 音は出さない（出力をつながない）
+        self._sink.videoFrameChanged.connect(self._on_frame)
+        self._player.errorOccurred.connect(lambda *_a: self._finish(url, "再生できません"))
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(lambda: self._finish(url, "1コマ目が出ません"))
+        self._timer.start(self.FRAME_TIMEOUT_MS)
+        self._player.setSource(QUrl.fromLocalFile(path))
+        self._player.play()
+
+    def _on_frame(self, frame) -> None:
+        url = self._cur
+        if not url or self._player is None:
+            return
+        try:
+            if not frame.isValid():
+                return
+            img = frame.toImage()
+            if img.isNull():
+                return
+        except Exception:
+            return
+        from futaba2b_html import ul_video_thumb_file
+        try:
+            if img.width() > 250 or img.height() > 250:
+                img = img.scaled(250, 250, Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+            p = ul_video_thumb_file(url)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".tmp")
+            if not img.save(str(tmp), "JPG", 85):
+                raise OSError("保存できません")
+            import os as _os
+            _os.replace(tmp, p)
+        except Exception as e:
+            self._finish(url, f"サムネを保存できません: {e}")
+            return
+        self._finish(url, "")
+
+    def _finish(self, url: str, err: str) -> None:
+        if url != self._cur:
+            return
+        self._cur = ""
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer.deleteLater()
+            self._timer = None
+        p, s = self._player, self._sink
+        self._player = self._sink = None
+        if p is not None:
+            # 読み込み中に壊すと落ちることがある（_stop_mp4 と同じ順番: 止める→ソースを外す→後で消す）
+            try:
+                p.stop()
+                p.setSource(QUrl())
+            except Exception:
+                pass
+            p.deleteLater()
+        if s is not None:
+            QTimer.singleShot(300, lambda s=s: s.deleteLater())   # bound method だと参照が切れて呼ばれない
+        if err:
+            self._failed[url] = err
+            print(f"[あぷの動画] サムネを作れません: {err}  {url}")
+        else:
+            from futaba2b_html import ul_video_thumb_uri
+            uri = ul_video_thumb_uri(url)
+            if uri:
+                self._apply(url, uri)
+        self._busy = False
+        QTimer.singleShot(self.GAP_MS, self._kick)
+
+    def _apply(self, url: str, uri: str) -> None:
+        """出来たサムネを、頼んできたスレ（の今のページ）に入れる"""
+        import json as _json
+        js = "window._ulvApply&&window._ulvApply(%s,%s);" % (_json.dumps(url), _json.dumps(uri))
+        for r in list(self._views):
+            v = r()
+            if v is None:
+                continue
+            try:
+                _safe_run_js(v._view, js)
+            except RuntimeError:
+                pass
+
+
+_UL_VTHUMBS = None
+
+
+def _ul_video_thumbs() -> "_UlVideoThumbs":
+    global _UL_VTHUMBS
+    if _UL_VTHUMBS is None:
+        _UL_VTHUMBS = _UlVideoThumbs()
+    return _UL_VTHUMBS
 
 
 def _hover_cursor_pos():
@@ -7080,6 +7347,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._bridge.delete_res_requested.connect(self._on_delete_res_with_hide)
         self._bridge.gallery_img_requested.connect(self._on_gallery_img)
         self._bridge.play_video_requested.connect(self._play_video)
+        self._bridge.ul_video_thumb_requested.connect(
+            lambda u: _ul_video_thumbs().request(u, self, self._fetcher, self._settings))
         self._bridge.quote_text_requested.connect(self._quote_text_selection)
         self._bridge.ng_text_requested.connect(self._on_ng_text)
         # 画像のオンマウス拡大
@@ -9721,6 +9990,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # 画像のオンマウス拡大の知らせ（設定OFFでも入れておき、知らせを受けた側で見る。
         # 設定を変えた時にページを読み直さなくても効くようにするため）
         _safe_run_js(self._view, _THREAD_HOVER_ZOOM_JS)
+        # あぷの動画（mp4）の「▶」の絵が見えたらサムネを頼む仕組み
+        _safe_run_js(self._view, _UL_VTHUMB_JS)
         # ヒートマップは position:fixed の独立オーバーレイなので、全描画・モード
         # 切替のたびにbodyが作り直される → ここ（描画完了フック）で再適用する。
         self._apply_heatmap()
@@ -11126,9 +11397,17 @@ class ThreadView(_MouseGestureMixin, QWidget):
                               ' data-full="'+_ua+'"'
                               ' onerror="_giVidFallback(this)"></video>')
                 else:
-                    _media = ('<img class="gv-ph thumb-shown" src="'
-                              + _video_ph_src(_ext_v) + '"'
-                              ' data-full="'+_ua+'">')
+                    from futaba2b_html import ul_video_thumb_uri as _ulv_uri
+                    _vu = _ulv_uri(it['url'])
+                    if _vu:
+                        # 1コマ目から作ったサムネ（_UlVideoThumbs）
+                        _media = ('<img class="ulv-thumb" src="' + _esc(_vu, quote=True) + '"'
+                                  ' data-ext="'+_esc(_ext_v, quote=True)+'" data-full="'+_ua+'">')
+                    else:
+                        # 見えたらサムネを頼む（_UL_VTHUMB_JS）
+                        _media = ('<img class="gv-ph thumb-shown" src="'
+                                  + _video_ph_src(_ext_v) + '"'
+                                  ' data-ext="'+_esc(_ext_v, quote=True)+'" data-full="'+_ua+'">')
             else:
                 _media = ('<img src="'+_esc(it['thumb'], quote=True)+'" loading="lazy"'
                           ' data-full="'+_ua+'" onerror="thumbFB(this)">')

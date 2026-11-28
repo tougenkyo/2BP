@@ -8,6 +8,7 @@ import re
 import urllib.parse
 import datetime as _dt
 import warnings
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 # レス本文が ">>1782546435472.jpg" 等のファイル名風だけの場合、BeautifulSoup が
@@ -2011,10 +2012,16 @@ def _apply_uploaders(text: str, uploaders: list,
                           f' preload="metadata" muted playsinline'
                           f' data-ext="{_e(_ext_v)}" data-full="{eu}"'
                           f' onerror="_giVidFallback(this)"></video>')
+            elif ul_video_thumb_uri(url):
+                # 1コマ目から作ったサムネがある（作ったのは 2BP。_UlVideoThumbs）
+                _media = (f'<img class="ul-thumb ulv-thumb"'
+                          f' src="{_e(ul_video_thumb_uri(url))}"'
+                          f' data-ext="{_e(_ext_v)}" data-full="{eu}">')
             else:
+                # 見えたら 2BP にサムネを頼み、出来たら差し替える（_UL_VTHUMB_JS）
                 _media = (f'<img class="ul-thumb gv-ph thumb-shown"'
                           f' src="{video_placeholder_src(_ext_v)}"'
-                          f' data-full="{eu}">')
+                          f' data-ext="{_e(_ext_v)}" data-full="{eu}">')
             link = (
                 f'<span class="ul-img-wrap">'
                 f'<span class="ul-fname">{em}</span>'
@@ -2272,6 +2279,26 @@ def video_placeholder_svg(ext: str) -> str:
         'font-family="sans-serif">' + _x + '</text>'
         '</svg>'
     )
+
+
+UL_VTHUMB_DIR = Path("data") / "img" / "_ulvthumb"   # あぷの mp4 の1コマ目から作ったサムネ
+
+
+def ul_video_thumb_file(url: str) -> Path:
+    """あぷの動画のサムネの置き場（URL ごとに1つ）"""
+    import hashlib
+    return UL_VTHUMB_DIR / (hashlib.md5((url or "").encode("utf-8")).hexdigest() + ".jpg")
+
+
+def ul_video_thumb_uri(url: str) -> str:
+    """作ってあれば、そのサムネの file:// の URL（無ければ空）"""
+    try:
+        p = ul_video_thumb_file(url)
+        if p.is_file() and p.stat().st_size > 0:
+            return p.resolve().as_uri()
+    except OSError:
+        pass
+    return ""
 
 
 def video_placeholder_src(ext: str) -> str:
