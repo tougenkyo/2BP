@@ -161,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.595"
+APP_VER = "0.9.596"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -8033,10 +8033,13 @@ class ThreadView(_MouseGestureMixin, QWidget):
         st["busy"] = True
         st["phase"] = "busy"
         st["last_full"] = bool(full)
+        st["t0"] = time.monotonic()
+        st["elapsed"] = 0
         st.pop("error", None)
         if st.get("cache"):
             st["cache"].pop("hidden", None)
         self.apply_ai_summary()
+        self._ai_sum_tick_start()
         skey = st["key"]
         prev_c = dict(st.get("cache") or {})
         import weakref as _wr
@@ -8056,7 +8059,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
                      "tokens_in": out["tokens_in"], "tokens_out": out["tokens_out"]}
                 _ai.save_cache(skey[0], skey[1], c)     # タブが閉じられても次に開けば出る
                 res.update(ok=True, cache=c)
-                print(f"[AI] 要約できました: No.{skey[1]} 入力{out['tokens_in']} 出力{out['tokens_out']}")
+                print(f"[AI] 要約できました: No.{skey[1]} {out['sec']}秒 入力{out['tokens_in']}"
+                      f" 考え{out['tokens_think']} 出力{out['tokens_out']} ({out['model']})")
             except _ai.AiError as e:
                 res.update(ok=False, error=str(e))
                 print(f"[AI] 要約できません: {e}")
@@ -8071,11 +8075,34 @@ class ThreadView(_MouseGestureMixin, QWidget):
                     pass                    # タブはもう閉じられた
         threading.Thread(target=_run, daemon=True).start()
 
+    def _ai_sum_tick_start(self) -> None:
+        """作っている間、欄の「○秒」を1秒ごとに進める（ページの数字だけ書き換える）"""
+        t = getattr(self, "_ai_sum_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setInterval(1000)
+            t.timeout.connect(self._ai_sum_tick)
+            self._ai_sum_timer = t
+        t.start()
+
+    def _ai_sum_tick(self) -> None:
+        st = getattr(self, "_ai_sum", None) or {}
+        if not st.get("busy"):
+            self._ai_sum_timer.stop()
+            return
+        st["elapsed"] = int(time.monotonic() - st.get("t0", time.monotonic()))
+        if getattr(self, "_thread_page_live", False):
+            _safe_run_js(self._view, "(function(){var e=document.querySelector('#__aisum .ai-sum-t');"
+                                     f"if(e)e.textContent='{st['elapsed']}';}})();")
+
     def _on_ai_sum_ready(self, res) -> None:
         st = self._ai_sum_st()
         if res.get("key") != st.get("key"):
             return                          # 別のスレになった（保存は済んでいる）
         st["busy"] = False
+        t = getattr(self, "_ai_sum_timer", None)
+        if t is not None:
+            t.stop()
         if res.get("ok"):
             st["phase"] = "done"
             st["cache"] = res.get("cache") or {}

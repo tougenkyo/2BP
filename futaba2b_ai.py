@@ -329,25 +329,61 @@ def _post(url: str, key: str, payload: dict, timeout=(10, 180)):
                          timeout=timeout)
 
 
+def thinking_config(model: str) -> Optional[dict]:
+    """要約に深い「考え」は要らないので、考える量をいちばん少なくする。
+    Gemini 3 以降（-latest の名前も）は thinkingLevel（Flash は minimal・それ以外は low）、
+    2.5 は thinkingBudget（Flash は 0 で切・Pro は切れないので最小の 128）、それより前は付けない。
+    既定の考える量（Gemini 3 Flash は high）のままだと、67件で100秒かかり、256件で時間切れになった"""
+    m = (model or "").lower()
+    if m.startswith(("gemini-1", "gemini-2.0")):
+        return None
+    if m.startswith("gemini-2.5"):
+        return {"thinkingBudget": 128 if "pro" in m else 0}
+    return {"thinkingLevel": "minimal" if "flash" in m else "low"}
+
+
+def _is_thinking_reject(status: int, body: str) -> bool:
+    """考える量の指定をこの種類が受け付けなかった（400。中身は処理されていない）"""
+    if status != 400:
+        return False
+    low = (body or "").lower()
+    return "thinking" in low
+
+
 def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1) -> dict:
-    """Gemini に要約を頼む（1回だけ。送り直さない）。
-    戻り値: {"summary", "model", "tokens_in", "tokens_out"}。できなかった時は AiError"""
+    """Gemini に要約を頼む。通信が切れた・時間切れ・混雑などでは送り直さない。
+    ただし「考える量の指定」をその種類が受け付けなかった時（400・処理されていない）だけは、
+    指定を外してもう1回だけ送る（-latest の名前の行き先が変わっても使えるように）。
+    戻り値: {"summary", "model", "tokens_in", "tokens_out", "tokens_think", "sec"}。できなかった時は AiError"""
     import requests
     if not key:
         raise AiError("API キーがありません。設定［AI要約］でキーを入れてください。")
     m = _model_path(model)
     url = f"{API_HOST}/v1beta/models/{m}:generateContent"
+    gen = {"temperature": 0.3, "maxOutputTokens": 8192}
+    tc = thinking_config(m)
+    if tc:
+        gen["thinkingConfig"] = tc
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt(length)}]},
         "contents": [{"role": "user", "parts": [{"text": text}]}],
-        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 8192},
+        "generationConfig": gen,
     }
-    try:
-        r = _post(url, key, payload)
-    except requests.Timeout:
-        raise AiError("Gemini から返事がありません（時間切れ）。もう一度試してください。")
-    except requests.RequestException as e:
-        raise AiError(f"Gemini につながりません（{type(e).__name__}）。もう一度試してください。")
+    t0 = time.monotonic()
+    for attempt in (1, 2):
+        try:
+            r = _post(url, key, payload)
+        except requests.Timeout:
+            raise AiError(f"Gemini から返事がありません（{int(time.monotonic() - t0)}秒で時間切れ）。"
+                          "もう一度試すか、設定［AI要約］で長さを「短め」にしてみてください。")
+        except requests.RequestException as e:
+            raise AiError(f"Gemini につながりません（{type(e).__name__}）。もう一度試してください。")
+        if (r.status_code != 200 and attempt == 1 and "thinkingConfig" in gen
+                and _is_thinking_reject(r.status_code, r.text or "")):
+            print(f"[AI] {m} は考える量の指定 {gen['thinkingConfig']} を受け付けなかったので、外して送り直します")
+            gen.pop("thinkingConfig", None)
+            continue
+        break
     if r.status_code != 200:
         raise _api_error(r.status_code, r.text or "")
     try:
@@ -376,7 +412,9 @@ def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1) 
     um = d.get("usageMetadata") or {}
     return {"summary": out, "model": d.get("modelVersion") or m,
             "tokens_in": int(um.get("promptTokenCount", 0) or 0),
-            "tokens_out": int(um.get("candidatesTokenCount", 0) or 0)}
+            "tokens_out": int(um.get("candidatesTokenCount", 0) or 0),
+            "tokens_think": int(um.get("thoughtsTokenCount", 0) or 0),
+            "sec": round(time.monotonic() - t0, 1)}
 
 
 def list_models(key: str) -> list[str]:
@@ -434,7 +472,9 @@ def block_html(state: dict) -> str:
     base = ('<div id="__aisum" class="ai-sum" style="margin:6px 0 10px;padding:6px 10px;'
             'border-left:3px solid #8a8fb0;color:#8a8fb0;font-size:90%;line-height:1.5">')
     if ph == "busy":
-        return base + '<div class="ai-sum-h"><b>AI要約</b>：要約を作っています…（Gemini）</div></div>'
+        sec = int(state.get("elapsed", 0) or 0)
+        return (base + '<div class="ai-sum-h"><b>AI要約</b>：要約を作っています…（Gemini・'
+                f'<span class="ai-sum-t">{sec}</span>秒）</div></div>')
     if ph == "error":
         prev = state.get("cache") or {}
         h = (base + '<div class="ai-sum-h"><b>AI要約</b>：できませんでした'
