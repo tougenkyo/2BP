@@ -24,6 +24,7 @@ from typing import Optional
 
 API_HOST = "https://generativelanguage.googleapis.com"
 DEFAULT_MODEL = "gemini-flash-latest"       # Google が最新の Flash に向けている名前
+LITE_MODEL = "gemini-flash-lite-latest"     # 速さ優先（最新の Flash-Lite）
 KEY_PAGE_URL = "https://aistudio.google.com/apikey"
 AI_KEY_FILE = Path("data/ai_key.json")
 AI_CACHE_DIR = Path("data/ai_summary")
@@ -321,25 +322,41 @@ def _api_error(status: int, body: str) -> AiError:
     return AiError(f"Gemini から断られました（{status}）。{short}")
 
 
-def _post(url: str, key: str, payload: dict, timeout=(10, 180)):
+def _post(url: str, key: str, payload: dict, timeout=(10, 180), stream: bool = False):
     import requests
     return requests.post(url, headers={"x-goog-api-key": key,
                                        "Content-Type": "application/json"},
                          data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                         timeout=timeout)
+                         timeout=timeout, stream=stream)
 
 
 def thinking_config(model: str) -> Optional[dict]:
-    """要約に深い「考え」は要らないので、考える量をいちばん少なくする。
+    """要約に深い「考え」は要らないので、考える量をいちばん少なくする（最初に試す指定）。
     Gemini 3 以降（-latest の名前も）は thinkingLevel（Flash は minimal・それ以外は low）、
     2.5 は thinkingBudget（Flash は 0 で切・Pro は切れないので最小の 128）、それより前は付けない。
     既定の考える量（Gemini 3 Flash は high）のままだと、67件で100秒かかり、256件で時間切れになった"""
+    c = thinking_candidates(model)
+    return c[0] if c else None
+
+
+def thinking_candidates(model: str) -> list:
+    """考える量の指定を、少ない順に試す並び（最後の None は「指定しない」）。
+    v0.9.596 では gemini-3.8-flash が minimal を受け付けず、指定なし（考え1334・37秒）になった。
+    受け付けた指定はこの種類について覚えておき、次からはそれだけを使う"""
     m = (model or "").lower()
+    if m in _good_think:
+        g = _good_think[m]
+        return [g, None] if g is not None else [None]
     if m.startswith(("gemini-1", "gemini-2.0")):
-        return None
+        return [None]
     if m.startswith("gemini-2.5"):
-        return {"thinkingBudget": 128 if "pro" in m else 0}
-    return {"thinkingLevel": "minimal" if "flash" in m else "low"}
+        return [{"thinkingBudget": 128 if "pro" in m else 0}, None]
+    if "flash" in m:
+        return [{"thinkingLevel": "minimal"}, {"thinkingLevel": "low"}, None]
+    return [{"thinkingLevel": "low"}, None]
+
+
+_good_think: dict = {}       # 種類 → 受け付けた考える量の指定（起動している間だけ）
 
 
 def _is_thinking_reject(status: int, body: str) -> bool:
@@ -350,71 +367,138 @@ def _is_thinking_reject(status: int, body: str) -> bool:
     return "thinking" in low
 
 
-def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1) -> dict:
-    """Gemini に要約を頼む。通信が切れた・時間切れ・混雑などでは送り直さない。
-    ただし「考える量の指定」をその種類が受け付けなかった時（400・処理されていない）だけは、
-    指定を外してもう1回だけ送る（-latest の名前の行き先が変わっても使えるように）。
-    戻り値: {"summary", "model", "tokens_in", "tokens_out", "tokens_think", "sec"}。できなかった時は AiError"""
+def _err_message(body: str) -> str:
+    try:
+        return str(((json.loads(body) or {}).get("error") or {}).get("message") or "")[:200]
+    except Exception:
+        return (body or "")[:200]
+
+
+_BLOCK_FIN = ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION")
+
+
+def summarize(text: str, key: str, model: str = DEFAULT_MODEL, length: int = 1,
+              on_text=None) -> dict:
+    """Gemini に要約を頼む（書いた所から少しずつ受け取る。on_text(ここまでの文) を呼ぶ）。
+    送り直すのは、中身が処理されていないと分かる次の2つだけ:
+      ・考える量の指定をその種類が受け付けなかった（400）→ 次に少ない指定で送る（最大3回）
+      ・混み合って断られた（503）→ 3秒待って1回だけ
+    時間切れ・途中で切れた・回数の上限（429）などでは送り直さない。
+    戻り値: {"summary", "model", "tokens_in", "tokens_out", "tokens_think", "sec", "think"}。
+    できなかった時は AiError"""
     import requests
     if not key:
         raise AiError("API キーがありません。設定［AI要約］でキーを入れてください。")
     m = _model_path(model)
-    url = f"{API_HOST}/v1beta/models/{m}:generateContent"
+    url = f"{API_HOST}/v1beta/models/{m}:streamGenerateContent?alt=sse"
     gen = {"temperature": 0.3, "maxOutputTokens": 8192}
-    tc = thinking_config(m)
-    if tc:
-        gen["thinkingConfig"] = tc
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt(length)}]},
         "contents": [{"role": "user", "parts": [{"text": text}]}],
         "generationConfig": gen,
     }
     t0 = time.monotonic()
-    for attempt in (1, 2):
+    cands = thinking_candidates(m)
+    ci = 0
+    busy_retried = False
+    while True:
+        tc = cands[ci]
+        if tc:
+            gen["thinkingConfig"] = tc
+        else:
+            gen.pop("thinkingConfig", None)
         try:
-            r = _post(url, key, payload)
+            r = _post(url, key, payload, stream=True)
         except requests.Timeout:
             raise AiError(f"Gemini から返事がありません（{int(time.monotonic() - t0)}秒で時間切れ）。"
                           "もう一度試すか、設定［AI要約］で長さを「短め」にしてみてください。")
         except requests.RequestException as e:
             raise AiError(f"Gemini につながりません（{type(e).__name__}）。もう一度試してください。")
-        if (r.status_code != 200 and attempt == 1 and "thinkingConfig" in gen
-                and _is_thinking_reject(r.status_code, r.text or "")):
-            print(f"[AI] {m} は考える量の指定 {gen['thinkingConfig']} を受け付けなかったので、外して送り直します")
-            gen.pop("thinkingConfig", None)
+        if r.status_code == 200:
+            break
+        body = r.text or ""
+        if ci + 1 < len(cands) and tc and _is_thinking_reject(r.status_code, body):
+            print(f"[AI] {m} は考える量の指定 {tc} を受け付けませんでした"
+                  f"（{_err_message(body)}）。{cands[ci + 1] or '指定なし'} で送り直します")
+            ci += 1
             continue
-        break
-    if r.status_code != 200:
-        raise _api_error(r.status_code, r.text or "")
+        if r.status_code == 503 and not busy_retried:
+            busy_retried = True
+            print(f"[AI] Gemini が混み合っていて断られました（処理はされていない）。3秒後に1回だけ送り直します")
+            time.sleep(3)
+            continue
+        raise _api_error(r.status_code, body)
+    _good_think[m.lower()] = tc
+
+    out: list[str] = []
+    fin = ""
+    um: dict = {}
+    mv = ""
+    last_cb = 0.0
+    def _lines():
+        # iter_lines() は 512 バイト溜まるまで渡さないので、届いた分をそのまま受けて行に分ける
+        buf = b""
+        for data in r.iter_content(chunk_size=None):
+            if not data:
+                continue
+            buf += data
+            while b"\n" in buf:
+                ln, buf = buf.split(b"\n", 1)
+                yield ln.rstrip(b"\r")
+        if buf.strip():
+            yield buf.rstrip(b"\r")
+
     try:
-        d = r.json()
-    except Exception:
-        raise AiError("Gemini の返事を読めませんでした。")
-    pf = d.get("promptFeedback") or {}
-    if pf.get("blockReason"):
-        raise AiError("スレの内容のため、Gemini が要約を断りました。")
-    cands = d.get("candidates") or []
-    if not cands:
-        raise AiError("Gemini から要約が返ってきませんでした。")
-    c0 = cands[0] or {}
-    parts = ((c0.get("content") or {}).get("parts")) or []
-    out = "".join(p.get("text", "") for p in parts
-                  if isinstance(p, dict) and not p.get("thought")).strip()
-    fin = str(c0.get("finishReason") or "")
-    if not out:
-        if fin in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"):
+        for raw in _lines():
+            if not raw:
+                continue
+            line = raw.decode("utf-8", "replace")
+            if not line.startswith("data:"):
+                continue
+            try:
+                d = json.loads(line[5:].strip())
+            except Exception:
+                continue
+            if d.get("error"):
+                e = d["error"] or {}
+                raise _api_error(int(e.get("code") or 500), json.dumps(d))
+            if (d.get("promptFeedback") or {}).get("blockReason"):
+                raise AiError("スレの内容のため、Gemini が要約を断りました。")
+            c0 = (d.get("candidates") or [{}])[0] or {}
+            got = "".join(p.get("text", "") for p in ((c0.get("content") or {}).get("parts") or [])
+                          if isinstance(p, dict) and not p.get("thought"))
+            if got:
+                out.append(got)
+            fin = str(c0.get("finishReason") or fin)
+            um = d.get("usageMetadata") or um
+            mv = d.get("modelVersion") or mv
+            if got and on_text is not None and time.monotonic() - last_cb >= 0.3:
+                last_cb = time.monotonic()
+                try:
+                    on_text("".join(out))
+                except Exception:
+                    pass
+    except requests.RequestException as e:
+        if not out:
+            raise AiError(f"Gemini の返事が途中で切れました（{type(e).__name__}）。もう一度試してください。")
+        fin = fin or "CUT"
+    finally:
+        r.close()
+    s = "".join(out).strip()
+    if not s:
+        if fin in _BLOCK_FIN:
             raise AiError("スレの内容のため、Gemini が要約を断りました。")
         if fin == "MAX_TOKENS":
             raise AiError("要約が長くなりすぎて途中で切れました。設定［AI要約］で長さを「短め」にしてみてください。")
         raise AiError(f"Gemini から要約が返ってきませんでした（{fin or '理由不明'}）。")
-    if fin == "MAX_TOKENS":
-        out += "\n（ここで切れました）"
-    um = d.get("usageMetadata") or {}
-    return {"summary": out, "model": d.get("modelVersion") or m,
+    if fin in ("MAX_TOKENS", "CUT"):
+        s += "\n（ここで切れました）"
+    return {"summary": s, "model": mv or m,
             "tokens_in": int(um.get("promptTokenCount", 0) or 0),
             "tokens_out": int(um.get("candidatesTokenCount", 0) or 0),
             "tokens_think": int(um.get("thoughtsTokenCount", 0) or 0),
-            "sec": round(time.monotonic() - t0, 1)}
+            "sec": round(time.monotonic() - t0, 1),
+            "think": tc}
 
 
 def list_models(key: str) -> list[str]:
@@ -473,8 +557,12 @@ def block_html(state: dict) -> str:
             'border-left:3px solid #8a8fb0;color:#8a8fb0;font-size:90%;line-height:1.5">')
     if ph == "busy":
         sec = int(state.get("elapsed", 0) or 0)
-        return (base + '<div class="ai-sum-h"><b>AI要約</b>：要約を作っています…（Gemini・'
-                f'<span class="ai-sum-t">{sec}</span>秒）</div></div>')
+        h = (base + '<div class="ai-sum-h"><b>AI要約</b>：要約を作っています…（Gemini・'
+             f'<span class="ai-sum-t">{sec}</span>秒）</div>')
+        part = state.get("partial") or ""
+        if part:
+            h += '<div class="ai-sum-b">' + _esc(part).replace("\n", "<br>") + '</div>'
+        return h + '</div>'
     if ph == "error":
         prev = state.get("cache") or {}
         h = (base + '<div class="ai-sum-h"><b>AI要約</b>：できませんでした'

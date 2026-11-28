@@ -7412,6 +7412,7 @@ class AppSettingsDialog(QDialog):
         self._ai_model.setEditable(True)
         self._ai_model.setMinimumContentsLength(24)
         self._ai_model.addItem(_ai.DEFAULT_MODEL)
+        self._ai_model.addItem(_ai.LITE_MODEL)
         b_list = QPushButton("一覧を取る（つながるか確かめる）")
         b_list.setAutoDefault(False)
         mrow.addWidget(self._ai_model, 1)
@@ -7422,6 +7423,8 @@ class AppSettingsDialog(QDialog):
             self._ai_length.addItem(f"{name}（{chars}）")
         fm.addRow("要約の長さ:", self._ai_length)
         _mn = QLabel(f"※ 「{_ai.DEFAULT_MODEL}」は、Google がその時いちばん新しい Flash に向けている名前です。\n"
+                     f"※ 遅いと感じたら「{_ai.LITE_MODEL}」（軽い Flash-Lite）にすると速くなります"
+                     "（要約の細かさは少し落ちることがあります）。\n"
                      "※ 2回目からは「前の要約＋新しいレス」だけを送るので、無料枠の消費が少なくて済みます。")
         _mn.setWordWrap(True); _mn.setStyleSheet("color: gray; font-size: 8pt;")
         fm.addRow(_mn)
@@ -7446,7 +7449,8 @@ class AppSettingsDialog(QDialog):
                 return
             cur = self._ai_model.currentText().strip()
             self._ai_model.clear()
-            for n in [_ai.DEFAULT_MODEL] + [n for n in names if n != _ai.DEFAULT_MODEL]:
+            for n in [_ai.DEFAULT_MODEL, _ai.LITE_MODEL] + [
+                    n for n in names if n not in (_ai.DEFAULT_MODEL, _ai.LITE_MODEL)]:
                 self._ai_model.addItem(n)
             self._ai_model.setCurrentText(cur or _ai.DEFAULT_MODEL)
             QMessageBox.information(self, "AI要約",

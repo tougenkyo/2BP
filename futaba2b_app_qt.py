@@ -161,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.596"
+APP_VER = "0.9.597"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7090,6 +7090,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
     _hz_ready        = Signal(object, int)  # (縮めた QImage, 世代) 画像のオンマウス拡大（BG→UI）
     _aimg_banner_ready = Signal(object)     # あいもげのスレの支援バナーを取り終えた（BG→UI。dict or None）
     _ai_sum_ready     = Signal(object)      # AI要約が返ってきた（BG→UI。dict）
+    _ai_sum_progress  = Signal(object)      # AI要約の書きかけ（BG→UI。{"key", "text"}）
     status_info       = Signal(object)  # ステータスバー更新用
     _del_result       = Signal(bool, str)  # 削除結果
     thread_loaded         = Signal(int, int)   # (thread_no, new_count) 未読バッジ用
@@ -7359,6 +7360,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._hz_ready.connect(self._show_img_hover)
         self._aimg_banner_ready.connect(self._on_aimg_banner_ready)
         self._ai_sum_ready.connect(self._on_ai_sum_ready)
+        self._ai_sum_progress.connect(self._on_ai_sum_progress)
         self._bridge.ai_summary_requested.connect(self._on_ai_sum_action)
         self._bridge.extract_text_requested.connect(self._on_extract_text)
         self._bridge.extract_clear_requested.connect(self._clear_extract_field)
@@ -8035,6 +8037,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         st["last_full"] = bool(full)
         st["t0"] = time.monotonic()
         st["elapsed"] = 0
+        st.pop("partial", None)
         st.pop("error", None)
         if st.get("cache"):
             st["cache"].pop("hidden", None)
@@ -8047,10 +8050,18 @@ class ThreadView(_MouseGestureMixin, QWidget):
         print(f"[AI] 要約を頼みます: No.{skey[1]} {info.get('count', 0)}件"
               f"{'（差分）' if info.get('incremental') else ''} {len(text)}字 model={model}")
 
+        def _partial(s):
+            v = ref()
+            if v is not None:
+                try:
+                    v._ai_sum_progress.emit({"key": skey, "text": s})
+                except RuntimeError:
+                    pass                    # タブはもう閉じられた
+
         def _run():
             res = {"key": skey}
             try:
-                out = _ai.summarize(text, key, model, length)
+                out = _ai.summarize(text, key, model, length, on_text=_partial)
                 c = {"summary": out["summary"], "model": out["model"],
                      "last_no": info["last_no"], "last_idx": info["last_idx"],
                      "first_idx": (int(prev_c.get("first_idx", 0) or 0)
@@ -8060,7 +8071,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 _ai.save_cache(skey[0], skey[1], c)     # タブが閉じられても次に開けば出る
                 res.update(ok=True, cache=c)
                 print(f"[AI] 要約できました: No.{skey[1]} {out['sec']}秒 入力{out['tokens_in']}"
-                      f" 考え{out['tokens_think']} 出力{out['tokens_out']} ({out['model']})")
+                      f" 考え{out['tokens_think']} 出力{out['tokens_out']} ({out['model']}"
+                      f"・考える量 {out.get('think') or '指定なし'})")
             except _ai.AiError as e:
                 res.update(ok=False, error=str(e))
                 print(f"[AI] 要約できません: {e}")
@@ -8095,11 +8107,21 @@ class ThreadView(_MouseGestureMixin, QWidget):
             _safe_run_js(self._view, "(function(){var e=document.querySelector('#__aisum .ai-sum-t');"
                                      f"if(e)e.textContent='{st['elapsed']}';}})();")
 
+    def _on_ai_sum_progress(self, p) -> None:
+        """書きかけの要約が届いた → 欄に出す（Gemini が書いた所から順に見える）"""
+        st = getattr(self, "_ai_sum", None) or {}
+        if not st.get("busy") or p.get("key") != st.get("key"):
+            return
+        st["partial"] = p.get("text") or ""
+        st["elapsed"] = int(time.monotonic() - st.get("t0", time.monotonic()))
+        self.apply_ai_summary()
+
     def _on_ai_sum_ready(self, res) -> None:
         st = self._ai_sum_st()
         if res.get("key") != st.get("key"):
             return                          # 別のスレになった（保存は済んでいる）
         st["busy"] = False
+        st.pop("partial", None)
         t = getattr(self, "_ai_sum_timer", None)
         if t is not None:
             t.stop()
