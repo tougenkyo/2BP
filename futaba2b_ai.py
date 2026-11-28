@@ -556,7 +556,9 @@ def _link(act: str, label: str) -> str:
 def block_html(state: dict) -> str:
     """スレに差し込む要約の欄。state: {"phase": "done|busy|error", ...}"""
     ph = state.get("phase")
-    base = ('<div id="__aisum" class="ai-sum" style="margin:6px 0 10px;padding:6px 10px;'
+    # display:flow-root: 返信モードではスレ画が左に回り込む（float）ので、そのままだと画像より下の行が
+    # 左端に戻ってしまう。欄を1つの塊にして、全部の行を画像の右にそろえる
+    base = ('<div id="__aisum" class="ai-sum" style="display:flow-root;margin:6px 0 10px;padding:6px 10px;'
             'border-left:3px solid #8a8fb0;color:#8a8fb0;font-size:90%;line-height:1.5">')
     if ph == "busy":
         sec = int(state.get("elapsed", 0) or 0)
