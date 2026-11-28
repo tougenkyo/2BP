@@ -777,35 +777,24 @@ class MainWindow(QMainWindow):
         sm.addSeparator()
         sm.addAction(QAction("お気に入りに追加(&A)", self, triggered=self._add_to_favorites))
         sm.addSeparator()
-        # あいもげ（nijiurachan.net）への書き込みの許可。ブラウザで「許可」を押してもらう
+        # あいもげ（nijiurachan.net）の設定は板設定の「あいもげ」タブにまとめた（v0.9.588）。
+        # ここは入り口の1つだけ。下の QAction は、タブの OK・ほかの所から切り替える時に使う
+        # （切り替えた時の描き直しなどは toggled につないだ所で行う）。メニューには出さない
+        sm.addAction(QAction("あいもげの設定…", self, triggered=self._open_aimg_settings))
         self._act_aimg_auth = QAction("あいもげの書き込みを許可する（ブラウザ）…", self,
                                       triggered=self._aimg_authorize)
         self._act_aimg_revoke = QAction("あいもげの許可を解除する…", self,
                                         triggered=self._aimg_revoke)
-        sm.addAction(self._act_aimg_auth)
-        sm.addAction(self._act_aimg_revoke)
-        sm.addAction(QAction("あいもげの告知を読む…", self,
-                             triggered=lambda: self._open_aimg_announcements()))
-        # あいもげの支援バナー（既定で出す。チェックで隠す）。並びは
-        # カタログの隠す → スレの隠す → 下に出す（カタログ）
         self._act_aimg_banner = QAction("あいもげのカタログの支援バナーを隠す", self, checkable=True)
         self._act_aimg_banner.setChecked(bool(getattr(self._settings, "aimg_banner_hidden", False)))
-        self._act_aimg_banner.setToolTip("カタログに出す支援バナーです（スレの中のバナーとは別に切り替えます）")
         self._act_aimg_banner.toggled.connect(self._toggle_aimg_banner)
-        sm.addAction(self._act_aimg_banner)
-        # スレの中の支援バナー（カタログとは別に。既定で出す。チェックで隠す）
         self._act_aimg_thread_banner = QAction("あいもげのスレの支援バナーを隠す", self, checkable=True)
         self._act_aimg_thread_banner.setChecked(
             bool(getattr(self._settings, "aimg_thread_banner_hidden", False)))
-        self._act_aimg_thread_banner.setToolTip("スレの一番上に出す支援バナーです（カタログのバナーとは別に切り替えます）")
         self._act_aimg_thread_banner.toggled.connect(self._toggle_aimg_thread_banner)
-        sm.addAction(self._act_aimg_thread_banner)
         self._act_aimg_banner_bottom = QAction("あいもげの支援バナーを下に出す", self, checkable=True)
         self._act_aimg_banner_bottom.setChecked(bool(getattr(self._settings, "aimg_banner_bottom", False)))
-        self._act_aimg_banner_bottom.setToolTip("チェックするとカタログとスレの一番下に、外すと一番上に出します")
         self._act_aimg_banner_bottom.toggled.connect(self._toggle_aimg_banner_bottom)
-        sm.addAction(self._act_aimg_banner_bottom)
-        sm.aboutToShow.connect(self._update_aimg_menu)
 
         hm = mb.addMenu("ヘルプ(&H)")
         hm.addAction(QAction("アップデートを確認(&U)…", self, triggered=self._check_for_update))
@@ -6186,23 +6175,93 @@ class MainWindow(QMainWindow):
                         nb.setCurrentIndex(i); break
         dlg.exec()
 
-    def _open_board_settings(self, tab_name: str = ""):
-        """現在の板の設定ダイアログを開く（カタログ・自動更新・スタイル）"""
-        inner = self._active_inner()
-        board = inner._board if inner else self._current_board
+    def _open_board_settings(self, tab_name: str = "", board: "BoardInfo | None" = None):
+        """板の設定ダイアログを開く（カタログ・自動更新・スタイル・あいもげの板ならあいもげ）。
+        board を渡さなければ今の板"""
+        if board is None:
+            inner = self._active_inner()
+            board = inner._board if inner else self._current_board
         if not board:
             return
+        import futaba2b_aimg as _aimg
         board_key = board.base_url
         display_name = self._board_display_name(board.name, board.url)
         bs = get_board_settings(board_key)
+        _ai_before = (getattr(bs, "aimg_show_tags", True), getattr(bs, "aimg_show_ai_title", True),
+                      getattr(bs, "aimg_show_ai_summary", True))
 
         def _on_apply(updated_bs):
+            if _aimg.is_aimg_board(board):
+                _ai_after = (updated_bs.aimg_show_tags, updated_bs.aimg_show_ai_title,
+                             updated_bs.aimg_show_ai_summary)
+                if _ai_after != _ai_before:
+                    self._reload_aimg_threads_of(board)
             self._on_board_settings_applied(board, updated_bs)
 
-        dlg = BoardSettingsDialog(bs, display_name, on_apply=_on_apply, parent=self)
+        dlg = BoardSettingsDialog(bs, display_name, on_apply=_on_apply, parent=self,
+                                  aimg=self._aimg_settings_hooks(board) if _aimg.is_aimg_board(board) else None)
         if tab_name:
             dlg.show_tab(tab_name)
         dlg.exec()
+
+    def _aimg_settings_hooks(self, board) -> dict:
+        """板設定の「あいもげ」タブに渡す物（今の値と、押した・OK の時に呼ぶ所）"""
+        import futaba2b_aimg as _aimg
+        slug = _aimg.slug_of(board.base_url)
+        is_mix = _aimg.is_mix(board)
+        s = self._settings
+
+        def _auth_text(sl):
+            import futaba2b_aimg_post as _ap
+            if _ap.is_authorized(sl):
+                exp = (_ap.credential_info(sl).get("expiresAt") or "")[:10]
+                return f"書き込みは許可済みです（{exp} まで）", True
+            return "書き込みはまだ許可していません（書き込む時にも許可を頼めます）", False
+
+        def _authorize(sl):
+            from futaba2b_dialogs import run_aimg_authorize
+            run_aimg_authorize(self, self._fetcher, slug=sl)
+
+        def _apply_banners(d):
+            # 設定メニューの時と同じ切り替え（描き直し・スレのバナーの出し入れ）を通す
+            for act, key in ((self._act_aimg_banner, "banner_hidden"),
+                             (self._act_aimg_thread_banner, "thread_banner_hidden"),
+                             (self._act_aimg_banner_bottom, "banner_bottom")):
+                if act.isChecked() != bool(d.get(key)):
+                    act.setChecked(bool(d.get(key)))
+
+        return {"slug": "aimg" if is_mix else slug, "is_mix": is_mix,
+                "banner_hidden": bool(getattr(s, "aimg_banner_hidden", False)),
+                "thread_banner_hidden": bool(getattr(s, "aimg_thread_banner_hidden", False)),
+                "banner_bottom": bool(getattr(s, "aimg_banner_bottom", False)),
+                "apply_banners": _apply_banners, "authorize": _authorize,
+                "revoke": self._aimg_revoke, "announce": lambda: self._open_aimg_announcements(),
+                "auth_text": _auth_text}
+
+    def _open_aimg_settings(self):
+        """設定メニューの「あいもげの設定…」: 今の板（あいもげでなければ二次元裏）の板設定の「あいもげ」タブ"""
+        import futaba2b_aimg as _aimg
+        b = None
+        try:
+            w = self._outer_tabs.currentWidget()
+            b = getattr(w, "_board", None) or self._current_board
+        except Exception:
+            pass
+        if b is None or not _aimg.is_aimg_board(b):
+            b = BoardInfo(name=_aimg.board_name("aimg"), url=_aimg.board_url("aimg"))
+        self._open_board_settings("あいもげ", board=b)
+
+    def _reload_aimg_threads_of(self, board):
+        """タグ・AI の出し方を変えた → その板の開いているスレを読み直す（総合の中のスレも）"""
+        base = board.base_url
+        for v in self._all_thread_views():
+            try:
+                vb = getattr(v, "_board", None)
+                if (vb is not None and vb.base_url == base and getattr(v, "_thread_no", 0)
+                        and not getattr(v, "_is_log", False)):
+                    v.reload_thread()
+            except RuntimeError:
+                pass
 
     def _on_board_settings_applied(self, board, bs):
         """板設定適用後: 開いているカタログを catset POST → 再取得"""

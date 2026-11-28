@@ -349,6 +349,10 @@ class BoardSettings:
         self.blur_quote_level:       str  = "mid"
         self.blur_image_level:       str  = "mid"
         self.catalog_few_res_count:  int  = 5
+        # あいもげ: スレ本文の下に出す物（タグ・AIのタイトル・AIの要約）。既定は全部出す
+        self.aimg_show_tags:         bool = True
+        self.aimg_show_ai_title:     bool = True
+        self.aimg_show_ai_summary:   bool = True
 
         self._load_from_file()
         self._remove_old_file()  # 旧形式ファイルが残っていれば削除
@@ -413,6 +417,9 @@ class BoardSettings:
         self.blur_quote_level        = _lv("blur_quote_level")
         self.blur_image_level        = _lv("blur_image_level")
         self.catalog_few_res_count   = int( _g("catalog_few_res_count", 5))
+        self.aimg_show_tags          = bool(_g("aimg_show_tags", True))
+        self.aimg_show_ai_title      = bool(_g("aimg_show_ai_title", True))
+        self.aimg_show_ai_summary    = bool(_g("aimg_show_ai_summary", True))
 
     def _read_my_section(self) -> dict | None:
         """futaba2b_boards.json 内の自分のキーを返す。
@@ -498,6 +505,9 @@ class BoardSettings:
             "blur_quote_level":       self.blur_quote_level,
             "blur_image_level":       self.blur_image_level,
             "catalog_few_res_count":  self.catalog_few_res_count,
+            "aimg_show_tags":         self.aimg_show_tags,
+            "aimg_show_ai_title":     self.aimg_show_ai_title,
+            "aimg_show_ai_summary":   self.aimg_show_ai_summary,
             }
             _tmp_b = _unique_tmp(_BOARDS_FILE)
             try:

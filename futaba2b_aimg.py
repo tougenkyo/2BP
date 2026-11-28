@@ -592,13 +592,28 @@ def tag_names(d: dict) -> list:
             if isinstance(g, dict) and isinstance(g.get("name"), str) and g.get("name")]
 
 
-def _ai_lines_html(data: dict) -> str:
-    """スレのタグ・AIのタイトル・AIの要約を、スレ本文の下に薄い色で出す HTML（無ければ空）"""
+def _ai_show_flags(board) -> tuple:
+    """板の設定で、スレ本文の下に出す物（タグ, AIのタイトル, AIの要約）。読めなければ全部出す"""
+    try:
+        from futaba2b_settings import get_board_settings
+        bs = get_board_settings(board.base_url)
+        return (bool(getattr(bs, "aimg_show_tags", True)),
+                bool(getattr(bs, "aimg_show_ai_title", True)),
+                bool(getattr(bs, "aimg_show_ai_summary", True)))
+    except Exception:
+        return (True, True, True)
+
+
+def _ai_lines_html(data: dict, show=(True, True, True)) -> str:
+    """スレのタグ・AIのタイトル・AIの要約を、スレ本文の下に薄い色で出す HTML（無ければ空）。
+    show は (タグ, AIのタイトル, AIの要約) を出すか（板の設定［あいもげ］）"""
     lines = []
-    tags = tag_names(data)
+    tags = tag_names(data) if show[0] else []
     if tags:
         lines.append("【タグ】" + " ".join(tags))
-    for key, label in (("aiTitle", "AIのタイトル"), ("aiSummary", "AIの要約")):
+    for key, label, on in (("aiTitle", "AIのタイトル", show[1]), ("aiSummary", "AIの要約", show[2])):
+        if not on:
+            continue
         v = data.get(key)
         t = (v.get("text") if isinstance(v, dict) else "") or ""
         t = t.strip()
@@ -642,7 +657,7 @@ def build_thread_html(data: dict, board, no: int, now: float,
     out.append(_media_html(op, slug, _OP_THUMB_MAX))
     out.append(_info_html(op, no, show_id))
     _bq = body_to_blockquote(op.get("body", ""), _extra_lines(op))
-    _ai = _ai_lines_html(data)
+    _ai = _ai_lines_html(data, _ai_show_flags(board))
     if _ai:
         _bq = _bq[:-len("</blockquote>")] + "<br>" + _ai + "</blockquote>"
     out.append(_bq)
