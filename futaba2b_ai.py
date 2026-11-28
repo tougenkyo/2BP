@@ -439,11 +439,7 @@ def typo_check(text: str, key: str, model: str = None) -> dict:
     pts = [str(p) for p in (d.get("points") or []) if str(p).strip()]
     if not cor.strip():
         cor = src
-    # 引用の行は変えさせない約束。変わっていたら、その行だけ元に戻す（行の数が同じ時）
-    s_lines, c_lines = src.split("\n"), cor.split("\n")
-    if len(s_lines) == len(c_lines):
-        c_lines = [s if s.lstrip().startswith(">") else c for s, c in zip(s_lines, c_lines)]
-        cor = "\n".join(c_lines)
+    cor = keep_layout(src, cor)
     changed = cor != src
     if not changed:
         pts = []
@@ -451,22 +447,61 @@ def typo_check(text: str, key: str, model: str = None) -> dict:
             "sec": out["sec"], "model": out["model"]}
 
 
+_WS_RE = re.compile(r"[\s​‌‍⁠﻿]+")
+
+
+def keep_layout(src: str, cor: str) -> str:
+    """AI の直した文から、空白・改行だけの違いを消して、書いた人の形に戻す。
+    v0.9.600 では、末尾の改行が消える・空白が増減するだけで「直す所がある」と出て、
+    結果の窓には何も色が付かなかった（改行や空白は取り消し線にならない）。
+      ・空白と改行を除くと同じ → 元の文のまま（直す所なし）
+      ・行の数が同じ → 中身が同じ行・引用の行（>）は元の行のまま。直した行も、行頭・行末の空白は元のまま
+      ・行の数が違う → 文全体の頭と終わりの空白・改行だけは元のまま"""
+    if _WS_RE.sub("", cor) == _WS_RE.sub("", src):
+        return src
+    s_lines, c_lines = src.split("\n"), cor.split("\n")
+    if len(s_lines) == len(c_lines):
+        out = []
+        for s, c in zip(s_lines, c_lines):
+            if s.lstrip().startswith(">") or _WS_RE.sub("", s) == _WS_RE.sub("", c):
+                out.append(s)
+            else:
+                lead = s[:len(s) - len(s.lstrip())]
+                trail = s[len(s.rstrip()):]
+                out.append(lead + c.strip() + trail)
+        return "\n".join(out)
+    lead = src[:len(src) - len(src.lstrip())]
+    trail = src[len(src.rstrip()):]
+    return lead + cor.strip() + trail
+
+
+def _show_ws(s: str, inserted: bool) -> str:
+    """空白・改行だけの違いを見える形に（改行は ↵、半角空白は ␣、全角空白は □）"""
+    h = _esc(s).replace(" ", "␣").replace("　", "□").replace("\t", "→")
+    return h.replace("\n", "↵<br>" if inserted else "↵")
+
+
 def diff_html(src: str, cor: str) -> str:
-    """直した所に色を付けた HTML（消した字は赤の取り消し線、足した字は緑の太字）"""
+    """直した所に色を付けた HTML（消した字は赤の取り消し線、足した字は緑の太字）。
+    空白・改行だけの違いは ↵ ␣ □ の印で見せる（そのままだと色が付かず見えない）"""
     import difflib
     sm = difflib.SequenceMatcher(None, src, cor, autojunk=False)
     out = []
     for op, a0, a1, b0, b1 in sm.get_opcodes():
         if op == "equal":
-            out.append(_esc(src[a0:a1]))
+            out.append(_esc(src[a0:a1]).replace("\n", "<br>"))
             continue
         if a1 > a0:
+            seg = src[a0:a1]
             out.append('<span style="color:#c0504d;text-decoration:line-through">'
-                       + _esc(src[a0:a1]) + '</span>')
+                       + (_show_ws(seg, False) if not seg.strip() else _esc(seg).replace("\n", "↵"))
+                       + '</span>')
         if b1 > b0:
+            seg = cor[b0:b1]
             out.append('<span style="color:#1a7f37;font-weight:bold;background:#e6ffec">'
-                       + _esc(cor[b0:b1]) + '</span>')
-    return "".join(out).replace("\n", "<br>")
+                       + (_show_ws(seg, True) if not seg.strip() else _esc(seg).replace("\n", "↵<br>"))
+                       + '</span>')
+    return "".join(out)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

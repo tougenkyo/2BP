@@ -29,6 +29,21 @@ from futaba2b_settings import (AppSettings, NgFilter, BoardSettings, get_board_s
 from futaba2b_const    import ThemeManager as _TM
 
 
+def _flash_popup(anchor: QWidget, text: str, msec: int = 2500) -> QLabel:
+    """ボタンの上に少しの間だけ出て消える知らせ（押す必要のない、確かめるだけの知らせ用）"""
+    lbl = QLabel(text, anchor.window(),
+                 Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+    lbl.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    lbl.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    lbl.setStyleSheet("QLabel{background:#333;color:#fff;padding:6px 12px;"
+                      "border:1px solid #555;border-radius:4px;font-size:10pt;}")
+    lbl.adjustSize()
+    lbl.move(anchor.mapToGlobal(QPoint(0, -lbl.height() - 4)))
+    lbl.show()
+    QTimer.singleShot(int(msec), lbl.close)
+    return lbl
+
+
 class _TegakiBridge(QObject):
     """手書きキャンバス(JS) → Python の設定保存ブリッジ。
     色・太さ・手ブレ補正・ペン先・W/H が変わるたびに JS から呼ばれる。
@@ -3360,7 +3375,8 @@ document.addEventListener('keydown',function(e){{
             QMessageBox.warning(self, "誤字チェック", res.get("error") or "調べられませんでした")
             return
         if not res.get("changed"):
-            QMessageBox.information(self, "誤字チェック", "直す所は見つかりませんでした。")
+            # 確かめるだけの知らせなので、押して閉じる窓ではなく少しの間だけ出す
+            self._typo_flash = _flash_popup(self._btn_typo, "直す所は見つかりませんでした")
             return
         src = getattr(self, "_typo_src", "")
         if self._comment.toPlainText() != src:
@@ -3385,8 +3401,9 @@ document.addEventListener('keydown',function(e){{
         dlg.setWindowTitle("誤字チェックの結果")
         dlg.resize(560, 460)
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel(f"直す所が {len(res['points']) or 1} か所見つかりました。"
-                             "（赤の取り消し線が元の字、緑が直した字）"))
+        _np = len(res.get("points") or [])
+        lay.addWidget(QLabel((f"直す所が {_np} か所見つかりました。" if _np else "直す所が見つかりました。")
+                             + "（赤の取り消し線が元の字、緑が直した字。↵ は改行、␣ は空白）"))
         tb = QTextBrowser()
         pts = "".join(f"<li>{_ai._esc(p)}</li>" for p in res["points"])
         tb.setHtml(('<div style="font-size:15px">' + _ai.diff_html(src, res["corrected"]) + '</div>'
