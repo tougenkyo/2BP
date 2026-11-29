@@ -732,6 +732,7 @@ class AppSettings:
         self.catalog_gif_anim:      bool = False  # ふたばのカタログで、動く GIF のスレは元の画像を出して動かす（通信が増える）
         self.aimg_catalog_gif_anim: bool = True   # あいもげのカタログで、動く GIF は元の画像を出して動かす（サイトと同じ）
         self.aimg_catalog_tags:     bool = True   # あいもげのカタログで、スレのタグをレス数の下に出す（サイトと同じ）
+        self.aimg_catalog_board_icon: bool = True  # あいもげ総合（全板）のカタログで、レス数の右に板のアイコンを出す
         # 既定OFF＝カタログに出さない（ONで最下部にまとめて表示）
         self.catalog_quarantine_bottom: bool = False  # 隔離スレ(json非存在)を最下部表示
         # 既定OFF＝カタログに出さない（ONで最下部にまとめて表示）
@@ -1339,6 +1340,7 @@ class AppSettings:
             self.catalog_gif_anim         = bool(raw.get("catalog_gif_anim", False))
             self.aimg_catalog_gif_anim    = bool(raw.get("aimg_catalog_gif_anim", True))
             self.aimg_catalog_tags        = bool(raw.get("aimg_catalog_tags", True))
+            self.aimg_catalog_board_icon  = bool(raw.get("aimg_catalog_board_icon", True))
             self.catalog_quarantine_bottom = bool(raw.get("catalog_quarantine_bottom", False))
             self.catalog_common_id_bottom = bool(raw.get("catalog_common_id_bottom", False))
             self.catalog_reverse_ng_top = bool(raw.get("catalog_reverse_ng_top", True))
@@ -1641,6 +1643,7 @@ class AppSettings:
                         "catalog_gif_anim":         self.catalog_gif_anim,
                         "aimg_catalog_gif_anim":    self.aimg_catalog_gif_anim,
                         "aimg_catalog_tags":        self.aimg_catalog_tags,
+                        "aimg_catalog_board_icon":  self.aimg_catalog_board_icon,
                         "catalog_quarantine_bottom": self.catalog_quarantine_bottom,
                         "catalog_common_id_bottom":  self.catalog_common_id_bottom,
                         "catalog_reverse_ng_top":    self.catalog_reverse_ng_top,

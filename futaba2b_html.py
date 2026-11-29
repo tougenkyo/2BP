@@ -676,7 +676,6 @@ body.cat-text-right .entry-title {
     font-size: 7pt; line-height: 1.25; padding: 0 3px; border-radius: 2px;
     background: rgba(0,0,0,.07); color: #555; white-space: nowrap;
 }
-.entry-tags span.tag-r18 { background: #cc1105; color: #fff; }
 body.cat-text-right .entry-tags { display: none; }   /* 文字位置=右は1行に並ぶので出さない */
 .entry.red-thread { border: 2px solid #cc1105; }
 .entry.red-thread .entry-title { color: #cc1105; font-weight: bold; }
@@ -3212,9 +3211,11 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
                      self_post_section: bool = False,
                      text_right: bool = False,
                      anim_gif: bool = False,
-                     show_tags: bool = False) -> str:
+                     show_tags: bool = False,
+                     show_board_icon: bool = True) -> str:
     """
     show_tags: True なら、あいもげのスレのタグ（e.disp_tags）をレス数の下に出す
+    show_board_icon: False なら、総合（全板）の板のアイコン（e.board_icon）を出さない
     anim_gif: True なら、動く GIF のスレ（e.anim_url があるスレ）は元の画像をセルに出して動かす
               （大きさはサムネと同じに抑える。オンマウス拡大などは今までどおり thumb_url）
     search_sections: None | (matched_list, unmatched_list)
@@ -3428,17 +3429,17 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
         # mode=json のOP本文が無い板・スレでは件名で代用する。
         _com_attr = _e((getattr(e, 'op_comment', '') or e.title or "")[:1000])
         # 総合（全板）の時だけ: レス数の右に、どの板のスレかのアイコン（右寄せ。読めなければ消す）
-        _bi = getattr(e, 'board_icon', '') or ''
+        _bi = (getattr(e, 'board_icon', '') or '') if show_board_icon else ''
         _board_icon = (f'<img class="cat-board-icon" src="{_e(_bi)}" alt="{_e(e.board_label or "")}" '
                        f'title="{_e(e.board_label or "")}" loading="lazy" '
                        f'onerror="this.style.display=\'none\'">' if _bi else '')
-        # あいもげのタグ（レス数の下。R18 は赤）
+        # あいもげのタグ（レス数の下）。R18 はサムネ右上の印で分かるので並べない
         _tags_html = ''
-        _dt = getattr(e, 'disp_tags', None) or []
+        _dt = [t for t in (getattr(e, 'disp_tags', None) or [])
+               if str(t).strip() and str(t).strip().upper().replace("-", "") != "R18"]
         if show_tags and _dt:
             _tags_html = ('<div class="entry-tags">' + "".join(
-                f'<span class="{"tag-r18" if t.upper().replace("-", "") == "R18" else ""}">{_e(t)}</span>'
-                for t in _dt if str(t).strip()) + '</div>')
+                f'<span>{_e(t)}</span>' for t in _dt) + '</div>')
         return (
             f'<div class="{ecls}"{style_attr} data-url="{url}" '
             f'data-com="{_com_attr}" '

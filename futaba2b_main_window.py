@@ -6183,8 +6183,9 @@ class MainWindow(QMainWindow):
         _before = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         _ai_before = bool(getattr(s, "ai_summary_enabled", False))
         # カタログの見え方の設定（変えたら開いているカタログを描き直す。既定が入の物は True で読む）
-        _gif_keys = ("catalog_gif_anim", "aimg_catalog_gif_anim", "aimg_catalog_tags")
-        _gif_on = ("aimg_catalog_gif_anim", "aimg_catalog_tags")
+        _gif_keys = ("catalog_gif_anim", "aimg_catalog_gif_anim", "aimg_catalog_tags",
+                     "aimg_catalog_board_icon")
+        _gif_on = ("aimg_catalog_gif_anim", "aimg_catalog_tags", "aimg_catalog_board_icon")
         _gif_before = tuple(bool(getattr(s, k, k in _gif_on)) for k in _gif_keys)
         dlg = AppSettingsDialog(s, on_apply=self._on_settings_applied,
                                 parent=self, aimg=self._aimg_settings_hooks())
@@ -6199,7 +6200,7 @@ class MainWindow(QMainWindow):
         if _after != _before:
             self._apply_aimg_settings(_before, _after)
         if tuple(bool(getattr(s, k, k in _gif_on)) for k in _gif_keys) != _gif_before:
-            # カタログの動く GIF・あいもげのタグを変えた → 開いているカタログを描き直す（取り直さない）
+            # カタログの動く GIF・あいもげのタグ・板のアイコンを変えた →開いているカタログを描き直す（取り直さない）
             for i in range(self._outer_tabs.count()):
                 inner = self._outer_tabs.widget(i)
                 if not isinstance(inner, BoardPane):

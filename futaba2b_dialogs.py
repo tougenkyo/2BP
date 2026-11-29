@@ -7465,6 +7465,10 @@ class AppSettingsDialog(QDialog):
         self._aimg_cat_tags.setToolTip("あいもげのサイトのカタログと同じく、スレに付いたタグ（［ゲーム］［R18］など）を\n"
                                        "セルのレス数の下に小さく出します（カタログの文字位置が「右」の時は出しません）。")
         cl.addWidget(self._aimg_cat_tags)
+        self._aimg_cat_board_icon = QCheckBox("総合（全板）のカタログで板のアイコンを出す（レス数の右に）")
+        self._aimg_cat_board_icon.setToolTip("総合（全板）のカタログで、どの板のスレかが分かるアイコンを\n"
+                                             "セルのレス数の右に出します（あいもげのサイトと同じ）。")
+        cl.addWidget(self._aimg_cat_board_icon)
 
         g_ban = QGroupBox("支援バナー"); f.addWidget(g_ban)
         bl = QVBoxLayout(g_ban)
@@ -7648,6 +7652,7 @@ class AppSettingsDialog(QDialog):
         self._aimg_banner_bottom.setChecked(bool(getattr(_s0, "aimg_banner_bottom", False)))
         self._aimg_cat_gif_anim.setChecked(bool(getattr(_s0, "aimg_catalog_gif_anim", True)))
         self._aimg_cat_tags.setChecked(bool(getattr(_s0, "aimg_catalog_tags", True)))
+        self._aimg_cat_board_icon.setChecked(bool(getattr(_s0, "aimg_catalog_board_icon", True)))
         self._aimg_refresh_auth()
         # AI要約
         self._ai_enabled.setChecked(bool(getattr(_s0, "ai_summary_enabled", False)))
@@ -7881,6 +7886,7 @@ class AppSettingsDialog(QDialog):
         s.aimg_banner_bottom      = self._aimg_banner_bottom.isChecked()
         s.aimg_catalog_gif_anim   = self._aimg_cat_gif_anim.isChecked()
         s.aimg_catalog_tags       = self._aimg_cat_tags.isChecked()
+        s.aimg_catalog_board_icon = self._aimg_cat_board_icon.isChecked()
 
         # AI要約（キーは設定ファイルに入れず、暗号化して別に置く）
         import futaba2b_ai as _ai

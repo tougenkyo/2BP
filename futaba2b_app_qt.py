@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.609"
+APP_VER = "0.9.610"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -15807,6 +15807,8 @@ class CatalogView(_MouseGestureMixin, QWidget):
                             # あいもげのタグをレス数の下に（設定［あいもげ］・既定は出す）
                             show_tags=bool(self._board is not None and _aimg.is_aimg_board(self._board)
                                            and getattr(self._settings, "aimg_catalog_tags", True)),
+                            # 総合（全板）の板のアイコン（設定［あいもげ］・既定は出す）
+                            show_board_icon=bool(getattr(self._settings, "aimg_catalog_board_icon", True)),
                             show_email=False,  # カタログのメール内容バッジ（フッタ）は常に非表示
                             show_badge=getattr(self._settings, "catalog_show_mail_badge", True),
                             # 履歴表示は隔離合成もID最下部送りも行わない
