@@ -2405,6 +2405,9 @@ class FutabaFetcher:
                 continue
             nos.add(no)
             _thumb = (v.get("thumb", "") or "").strip()
+            _src = (v.get("src", "") or "").strip()
+            if not _src and v.get("tim") and v.get("ext"):
+                _src = f"src/{v.get('tim')}{v.get('ext')}"     # src が無い時はふたばの名前の決まりで作る
             info_map[no] = {
                 "email": (v.get("email", "") or "").strip(),
                 "id":    (v.get("id", "") or "").strip(),
@@ -2412,6 +2415,9 @@ class FutabaFetcher:
                 "sub":   v.get("sub", "") or "",
                 # 隔離スレ合成用に絶対URL化（json は "/b/thumb/..." 形式）
                 "thumb": urllib.parse.urljoin(board.base_url, _thumb) if _thumb else "",
+                # スレ画の元の画像と拡張子（カタログの GIF を動かす設定で使う）
+                "src":   urllib.parse.urljoin(board.base_url, _src) if _src else "",
+                "ext":   (v.get("ext", "") or "").strip().lower(),
             }
         return {"map": info_map, "nos": nos}
 

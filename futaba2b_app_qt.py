@@ -161,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.604"
+APP_VER = "0.9.605"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2839,6 +2839,13 @@ def _minimal_bridge_js() -> str:
             print("[ERRPAGE] WARNING: qwebchannel.js not found in qrc")
             _qwc_inline_cache = _MINIMAL_BRIDGE_JS
     return _qwc_inline_cache
+
+
+def _futaba_anim_url(ji: dict) -> str:
+    """板の mode=json の1スレ分から、スレ画が GIF ならその元の画像の URL（違えば空）"""
+    if not isinstance(ji, dict):
+        return ""
+    return ji.get("src", "") if (ji.get("ext", "") == ".gif" and ji.get("src")) else ""
 
 
 def _json_com_to_text(com: str) -> str:
@@ -14664,6 +14671,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
                     if _ji.get("email"):
                         _e_ent.email = _ji["email"]
                     _e_ent.op_id = _ji.get("id", "")
+                    _e_ent.anim_url = _futaba_anim_url(_ji)   # 動く GIF のスレの元の画像
                     # オンマウス表示用のOP本文（title はカタログHTML由来のまま）
                     _e_ent.op_comment = _json_com_to_text(_ji.get("com", ""))
             # 隔離スレNo集合（json∖cat）を算出。タブのオレンジ判定用で、
@@ -14821,6 +14829,13 @@ class CatalogView(_MouseGestureMixin, QWidget):
                 out.add(int(_m.group(1)))
         return out
 
+    def _catalog_anim_gif(self) -> bool:
+        """カタログの動く GIF を動かすか（あいもげ: 設定［あいもげ］既定 ON／ふたば: 設定［全般］既定 OFF）"""
+        b = getattr(self, "_board", None)
+        if b is not None and _aimg.is_aimg_board(b):
+            return bool(getattr(self._settings, "aimg_catalog_gif_anim", True))
+        return bool(getattr(self._settings, "catalog_gif_anim", False))
+
     def _merge_catalog_json(self, jinfo):
         """mode=json取得結果をカタログエントリにマージ。
         jinfo: {"map":{no:{email,id,com,sub,thumb}}, "nos":set} または None（取得失敗）。
@@ -14863,6 +14878,12 @@ class CatalogView(_MouseGestureMixin, QWidget):
                 _cm = _json_com_to_text(ji.get("com", ""))
                 if _cm and e.op_comment != _cm:
                     e.op_comment = _cm; changed = True
+                # 動く GIF のスレの元の画像（「カタログの GIF を動かす」の時だけ描き直しが要る）
+                _au = _futaba_anim_url(ji)
+                if e.anim_url != _au:
+                    e.anim_url = _au
+                    if getattr(self._settings, "catalog_gif_anim", False):
+                        changed = True
         # 2) 隔離スレ（json∖cat）を合成して最下部用に同期
         if getattr(self._settings, 'catalog_quarantine_bottom', False):
             real = [e for e in self._all_entries if not getattr(e, 'is_quarantine', False)]
@@ -15670,6 +15691,8 @@ class CatalogView(_MouseGestureMixin, QWidget):
                             footer_html=_footer,
                             hover_zoom=getattr(self._settings, "catalog_hover_zoom", False),
                             hover_comment=getattr(self._settings, "catalog_hover_comment", False),
+                            # 動く GIF（あいもげは既定で動かす・ふたばは既定で止めたまま）
+                            anim_gif=self._catalog_anim_gif(),
                             show_email=False,  # カタログのメール内容バッジ（フッタ）は常に非表示
                             show_badge=getattr(self._settings, "catalog_show_mail_badge", True),
                             # 履歴表示は隔離合成もID最下部送りも行わない

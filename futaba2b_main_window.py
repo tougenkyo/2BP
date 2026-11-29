@@ -6177,6 +6177,8 @@ class MainWindow(QMainWindow):
                  "aimg_banner_hidden", "aimg_thread_banner_hidden", "aimg_banner_bottom")
         _before = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         _ai_before = bool(getattr(s, "ai_summary_enabled", False))
+        _gif_keys = ("catalog_gif_anim", "aimg_catalog_gif_anim")
+        _gif_before = tuple(bool(getattr(s, k, k == "aimg_catalog_gif_anim")) for k in _gif_keys)
         dlg = AppSettingsDialog(s, on_apply=self._on_settings_applied,
                                 parent=self, aimg=self._aimg_settings_hooks())
         if tab_name:
@@ -6189,6 +6191,19 @@ class MainWindow(QMainWindow):
         _after = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         if _after != _before:
             self._apply_aimg_settings(_before, _after)
+        if tuple(bool(getattr(s, k, k == "aimg_catalog_gif_anim")) for k in _gif_keys) != _gif_before:
+            # カタログの動く GIF を変えた → 開いているカタログを描き直す（取り直さない）
+            for i in range(self._outer_tabs.count()):
+                inner = self._outer_tabs.widget(i)
+                if not isinstance(inner, BoardPane):
+                    continue
+                for j in range(inner.count()):
+                    cv = inner.widget(j)
+                    if isinstance(cv, CatalogView) and getattr(cv, "_all_entries", None):
+                        try:
+                            cv._re_render_light()
+                        except RuntimeError:
+                            pass
         if bool(getattr(s, "ai_summary_enabled", False)) != _ai_before:
             # AI要約を使う・使わないを変えた → 開いているスレの要約の欄を出し入れする
             for v in self._all_thread_views():

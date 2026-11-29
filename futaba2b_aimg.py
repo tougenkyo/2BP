@@ -1219,6 +1219,12 @@ def fetch_catalog(fetcher, board, sort: int = 0):
         pairs.setdefault(rs, []).append((no, t["id"]))
         a = _first_attachment(op)
         thumb = to_virtual_image((a or {}).get("thumbnailUrl") or "", rs, "thumb") if a else ""
+        # 動く画像（GIF など）。サムネ（webp）は止まった絵で、あいもげのサイトのカタログは
+        # 元の画像をそのまま出して動かしている。設定でそうする時に使う（anim_url）
+        anim = ""
+        if a and a.get("originalUrl") and (
+                str(a.get("kind") or "") == "animated" or str(a.get("mime") or "").lower() == "image/gif"):
+            anim = to_virtual_image(a["originalUrl"], rs, "src")
         text = op.get("body", "") or ""
         text = re.sub(r"[-]", "", text)
         first = next((l.strip() for l in text.splitlines() if l.strip()), "")
@@ -1243,7 +1249,7 @@ def fetch_catalog(fetcher, board, sort: int = 0):
             is_red=is_red,
             # ホバーの本文の頭にタグを出す（セルの文字・NG は今まで通り title）
             op_comment=("".join(f"［{x}］" for x in tags) + "\n" if tags else "") + text,
-            board=_boards.get(rs, board) if mix else board, tags=tags))
+            board=_boards.get(rs, board) if mix else board, tags=tags, anim_url=anim))
     if sort == 4:       # 少順（API は多い順だけなので逆にする）
         entries.reverse()
     for rs, pl in pairs.items():

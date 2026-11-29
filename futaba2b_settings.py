@@ -729,6 +729,8 @@ class AppSettings:
         # オンマウス表示までの待ち時間(ms)。0=即時（従来の挙動）
         self.catalog_hover_delay_ms: int = 300
         self.catalog_show_mail_badge:  bool = True  # サムネ右上にメール欄/IDバッジ表示
+        self.catalog_gif_anim:      bool = False  # ふたばのカタログで、動く GIF のスレは元の画像を出して動かす（通信が増える）
+        self.aimg_catalog_gif_anim: bool = True   # あいもげのカタログで、動く GIF は元の画像を出して動かす（サイトと同じ）
         # 既定OFF＝カタログに出さない（ONで最下部にまとめて表示）
         self.catalog_quarantine_bottom: bool = False  # 隔離スレ(json非存在)を最下部表示
         # 既定OFF＝カタログに出さない（ONで最下部にまとめて表示）
@@ -1333,6 +1335,8 @@ class AppSettings:
                 self.catalog_hover_delay_ms = 300
             self.catalog_hover_delay_ms = min(3000, max(0, self.catalog_hover_delay_ms))
             self.catalog_show_mail_badge  = bool(raw.get("catalog_show_mail_badge",  True))
+            self.catalog_gif_anim         = bool(raw.get("catalog_gif_anim", False))
+            self.aimg_catalog_gif_anim    = bool(raw.get("aimg_catalog_gif_anim", True))
             self.catalog_quarantine_bottom = bool(raw.get("catalog_quarantine_bottom", False))
             self.catalog_common_id_bottom = bool(raw.get("catalog_common_id_bottom", False))
             self.catalog_reverse_ng_top = bool(raw.get("catalog_reverse_ng_top", True))
@@ -1632,6 +1636,8 @@ class AppSettings:
                         "catalog_hover_comment": self.catalog_hover_comment,
                         "catalog_hover_delay_ms": self.catalog_hover_delay_ms,
                         "catalog_show_mail_badge":  self.catalog_show_mail_badge,
+                        "catalog_gif_anim":         self.catalog_gif_anim,
+                        "aimg_catalog_gif_anim":    self.aimg_catalog_gif_anim,
                         "catalog_quarantine_bottom": self.catalog_quarantine_bottom,
                         "catalog_common_id_bottom":  self.catalog_common_id_bottom,
                         "catalog_reverse_ng_top":    self.catalog_reverse_ng_top,

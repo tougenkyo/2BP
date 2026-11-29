@@ -3087,8 +3087,11 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
                      ng_section: bool = False,
                      history_mode: bool = False,
                      self_post_section: bool = False,
-                     text_right: bool = False) -> str:
+                     text_right: bool = False,
+                     anim_gif: bool = False) -> str:
     """
+    anim_gif: True なら、動く GIF のスレ（e.anim_url があるスレ）は元の画像をセルに出して動かす
+              （大きさはサムネと同じに抑える。オンマウス拡大などは今までどおり thumb_url）
     search_sections: None | (matched_list, unmatched_list)
     指定された場合、matched を上にセクション表示する
     正規表現は呼び出し元で処理済み
@@ -3160,7 +3163,15 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
         title    = (e.title or "")[:char_limit]
         tu       = _e(e.thumb_url or "")
         url      = _e(e.thread_url or "")
-        img_elem = f'<img src="{tu}" loading="lazy">' if tu else ""
+        _au      = _e(getattr(e, "anim_url", "") or "") if anim_gif else ""
+        if tu and _au:
+            # 動く GIF: 元の画像（大きい）をサムネと同じ大きさに抑えて出す。読めなければサムネに戻す
+            img_elem = (f'<img class="cat-anim" src="{_au}" loading="lazy" decoding="async" '
+                        f'style="max-width:calc(var(--thumb-w,84px) - 4px);'
+                        f'max-height:calc(var(--thumb-w,84px) - 4px)" '
+                        f'onerror="this.onerror=null;this.classList.remove(\'cat-anim\');this.src=\'{tu}\'">')
+        else:
+            img_elem = f'<img src="{tu}" loading="lazy">' if tu else ""
         res_cnt  = e.res_count
         prev_cnt = (read_counts or {}).get(e.thread_url, 0)
         delta    = max(0, res_cnt - prev_cnt) if prev_cnt else 0

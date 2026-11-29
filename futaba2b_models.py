@@ -179,6 +179,10 @@ class CatalogEntry:
     board: Optional[BoardInfo] = None
     # あいもげのスレのタグ（［ゲーム］［R18］など）。カタログの検索欄でも当たる
     tags: list = field(default_factory=list)
+    # 動く GIF のスレの元の画像。設定で「カタログの GIF を動かす」の時だけ、セルの画像に使う
+    # （サムネは止まった絵なので。オンマウス拡大・NG画像の照合は今までどおり thumb_url）。
+    # あいもげはカタログの添付（kind=animated）、ふたばは板の mode=json（ext=.gif）から入れる
+    anim_url: str = ""
 
 
 # ── 板内検索（ふたばの検索モード mode=search）───────────────────────────────

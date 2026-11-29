@@ -6271,6 +6271,13 @@ class AppSettingsDialog(QDialog):
         _hd_lay.addStretch()
         cat_hover_lay.addLayout(_hd_lay)
         cat_hover_lay.addWidget(self._cat_mail_badge)
+        # 動く GIF（ふたば。既定は止めたまま。あいもげの分は［あいもげ］タブ）
+        self._cat_gif_anim = QCheckBox("カタログの動く GIF を動かす（ふたば）")
+        self._cat_gif_anim.setToolTip(
+            "スレ画が GIF のスレは、カタログのセルに元の画像を出して動かします。\n"
+            "サムネより大きい元の画像を読むので、そのぶん通信が増え、カタログが重くなることがあります。\n"
+            "（見えているセルの分だけ読みます。あいもげの分は［あいもげ］タブで切り替えます）")
+        cat_hover_lay.addWidget(self._cat_gif_anim)
         cat_hover_lay.addWidget(self._cat_common_id_bottom)
         cat_hover_lay.addWidget(self._cat_rev_top)
         cat_hover_lay.addWidget(self._cat_ng_section)
@@ -7447,6 +7454,14 @@ class AppSettingsDialog(QDialog):
         _n.setWordWrap(True); _n.setStyleSheet("color: gray; font-size: 8pt;")
         al.addWidget(_n)
 
+        g_cat = QGroupBox("カタログ"); f.addWidget(g_cat)
+        cl = QVBoxLayout(g_cat)
+        self._aimg_cat_gif_anim = QCheckBox("カタログの動く GIF を動かす（あいもげのサイトと同じ）")
+        self._aimg_cat_gif_anim.setToolTip(
+            "動く GIF のスレは、カタログのセルに元の画像を出して動かします（あいもげのサイトと同じ見え方）。\n"
+            "サムネより大きい元の画像を読むので、そのぶん通信が増えます（見えているセルの分だけ読みます）。")
+        cl.addWidget(self._aimg_cat_gif_anim)
+
         g_ban = QGroupBox("支援バナー"); f.addWidget(g_ban)
         bl = QVBoxLayout(g_ban)
         self._aimg_banner_hidden = QCheckBox("カタログの支援バナーを隠す")
@@ -7627,6 +7642,7 @@ class AppSettingsDialog(QDialog):
         self._aimg_banner_hidden.setChecked(bool(getattr(_s0, "aimg_banner_hidden", False)))
         self._aimg_thread_banner_hidden.setChecked(bool(getattr(_s0, "aimg_thread_banner_hidden", False)))
         self._aimg_banner_bottom.setChecked(bool(getattr(_s0, "aimg_banner_bottom", False)))
+        self._aimg_cat_gif_anim.setChecked(bool(getattr(_s0, "aimg_catalog_gif_anim", True)))
         self._aimg_refresh_auth()
         # AI要約
         self._ai_enabled.setChecked(bool(getattr(_s0, "ai_summary_enabled", False)))
@@ -7721,6 +7737,7 @@ class AppSettingsDialog(QDialog):
         self._cat_hover_delay.setValue(getattr(s, "catalog_hover_delay_ms", 300))
         self._cat_hover_comment.setChecked(getattr(s, "catalog_hover_comment", False))
         self._cat_mail_badge.setChecked(getattr(s, "catalog_show_mail_badge", True))
+        self._cat_gif_anim.setChecked(bool(getattr(s, "catalog_gif_anim", False)))
         self._cat_quarantine.setChecked(getattr(s, "catalog_quarantine_bottom", False))
         self._cat_common_id_bottom.setChecked(getattr(s, "catalog_common_id_bottom", False))
         self._cat_rev_top.setChecked(getattr(s, "catalog_reverse_ng_top", True))
@@ -7857,6 +7874,7 @@ class AppSettingsDialog(QDialog):
         s.aimg_banner_hidden      = self._aimg_banner_hidden.isChecked()
         s.aimg_thread_banner_hidden = self._aimg_thread_banner_hidden.isChecked()
         s.aimg_banner_bottom      = self._aimg_banner_bottom.isChecked()
+        s.aimg_catalog_gif_anim   = self._aimg_cat_gif_anim.isChecked()
 
         # AI要約（キーは設定ファイルに入れず、暗号化して別に置く）
         import futaba2b_ai as _ai
@@ -7940,6 +7958,7 @@ class AppSettingsDialog(QDialog):
         s.catalog_hover_delay_ms  = self._cat_hover_delay.value()
         s.catalog_hover_comment   = self._cat_hover_comment.isChecked()
         s.catalog_show_mail_badge  = self._cat_mail_badge.isChecked()
+        s.catalog_gif_anim         = self._cat_gif_anim.isChecked()
         s.catalog_quarantine_bottom = self._cat_quarantine.isChecked()
         s.catalog_common_id_bottom = self._cat_common_id_bottom.isChecked()
         s.catalog_reverse_ng_top = self._cat_rev_top.isChecked()
