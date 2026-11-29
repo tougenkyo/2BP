@@ -487,6 +487,11 @@ class MainWindow(QMainWindow):
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter = self._splitter
         self.setCentralWidget(splitter)
+        # スレ・カタログ・板内検索・画像タブで共有するプロファイル（v0.9.608。タブごとに作って
+        # 消すと画面が固まっていた）。タブの入れ物（splitter）より後にこの窓の子として作るので、
+        # 終わる時はタブ（＝ページ）が先に消え、ページの残ったプロファイルを消さない
+        from futaba2b_app_qt import init_shared_web_profile
+        init_shared_web_profile(self)
 
         # 左: 板ツリー
         self._tree_pane = BoardTreePane(self._settings, self)

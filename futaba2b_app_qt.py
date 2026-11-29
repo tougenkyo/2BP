@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.607"
+APP_VER = "0.9.608"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -367,6 +367,63 @@ def _is_default_profile(profile) -> bool:
         return True
 
 
+# ── スレ・カタログ・板内検索・画像タブで共有するプロファイル ─────────────────────
+# v0.9.607 まではタブごとに自分専用のプロファイル（名前なし＝off-the-record）を作り、
+# 閉じる時に消していた。プロファイルを消すと Chromium が中身（クッキー・保存場所・
+# 通信の入れ物）を画面のスレッドで片付けるので、サブ機で 3〜5 秒の固まりになっていた
+# （[固まり] の Qt の中: QWebEngineProfile::~QWebEngineProfile → ProfileAdapter →
+#   CookieMonsterDelegateQt。消す時の子の外しがアプリのイベントフィルタも何千回も呼ぶ）。
+# 設定はどれも同じ（UA・インターセプター・file:// から https/file を読める）で、
+# ページの JS は localStorage もクッキーも使わないので、1つを共有して終わるまで消さない。
+# ページはプロファイルではなくビューの子にする（Qt の決まりどおり、ページを先に消すため）。
+# プロファイルはメインの窓の子（タブの入れ物より後に作る）なので、終わる時もタブ（ページ）が先に消える。
+_SHARED_PROFILE = None
+
+
+def _forget_shared_profile(*_a) -> None:
+    global _SHARED_PROFILE
+    _SHARED_PROFILE = None
+
+
+def init_shared_web_profile(owner=None):
+    """共有のプロファイル（無ければ作る）。owner はメインの窓（無ければアプリ）"""
+    global _SHARED_PROFILE
+    if _SHARED_PROFILE is not None:
+        return _SHARED_PROFILE
+    parent = owner if owner is not None else QApplication.instance()
+    p = QWebEngineProfile(parent)            # 名前なし = off-the-record（ディスクに残さない）
+    p.setHttpUserAgent(UA)
+    p.setUrlRequestInterceptor(_web_interceptor())
+    st = p.settings()
+    # file:// のページからふたば・あいもげの画像（https）と、画像のキャッシュ（file://）を読む
+    st.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+    st.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+    try:
+        p.destroyed.connect(_forget_shared_profile)
+    except Exception:
+        pass
+    _SHARED_PROFILE = p
+    return p
+
+
+def _shared_web_profile():
+    return init_shared_web_profile()
+
+
+def _is_shared_profile(profile) -> bool:
+    """profile が共有のプロファイル（消してはいけない）か"""
+    sp = _SHARED_PROFILE
+    if profile is None or sp is None:
+        return False
+    if profile is sp:
+        return True
+    try:
+        from shiboken6 import getCppPointer
+        return getCppPointer(profile)[0] == getCppPointer(sp)[0]
+    except Exception:
+        return False
+
+
 def _release_web_page(view, page, profile, blank_parent=None,
                       channel=None, bridge=None) -> None:
     """閉じるビューのページと、そのページ専用のプロファイルを Qt の決まった順番で消す。
@@ -383,8 +440,8 @@ def _release_web_page(view, page, profile, blank_parent=None,
          プロファイルを消す
     終了の途中はイベントループがもう回らず待てないので、ページ→プロファイルの順に
     そのまま消す（後回しの削除は出した順に片付く）。既定のプロファイルは消さない。"""
-    if profile is not None and _is_default_profile(profile):
-        profile = None
+    if profile is not None and (_is_shared_profile(profile) or _is_default_profile(profile)):
+        profile = None              # 共有・既定のプロファイルは消さない（ページだけ片付ける）
     if view is not None:
         try:
             view.setPage(QWebEnginePage(blank_parent if blank_parent is not None else view))
@@ -7531,14 +7588,9 @@ class ThreadView(_MouseGestureMixin, QWidget):
         lay.addWidget(tb)
 
         # WebEngineView
-        # off-the-record（名前なし）: ディスクキャッシュを一切作らない
-        self._profile     = QWebEngineProfile(self)
-        self._profile.setHttpUserAgent(UA)
-        self._profile.setUrlRequestInterceptor(_web_interceptor())
-        # file:// 経由でロードしたHTMLからhttps://画像・動画を読み込めるようにする
-        self._profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        self._page    = _DebugPage(self._profile, self._profile)  # page親=profile→先に削除されwarning回避
+        # 共有のプロファイル（off-the-record。タブごとに作って消すと固まる → _shared_web_profile）
+        self._profile     = _shared_web_profile()
+        self._page    = _DebugPage(self._profile, self)   # ページはビューの子（プロファイルより先に消える）
         self._channel = QWebChannel(self._page)
         self._bridge  = ThreadBridge(self)
         self._channel.registerObject("bridge", self._bridge)
@@ -13405,6 +13457,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
 
         _page   = getattr(self, '_page', None)
         _prof   = getattr(self, '_profile', None)
+        if _is_shared_profile(_prof) or (_prof is not None and _is_default_profile(_prof)):
+            _prof = None            # 共有のプロファイルは消さない（ページだけ片付ける）
         _chan   = getattr(self, '_channel', None)
         _bridge = getattr(self, '_bridge', None)
         self._page = self._profile = self._channel = self._bridge = None
@@ -13934,18 +13988,10 @@ class CatalogView(_MouseGestureMixin, QWidget):
                                    self._ask_search_text)
         lay.addWidget(_tb_box)
 
-        # off-the-record: ディスクキャッシュなし
-        self._profile = QWebEngineProfile(self)
-        self._profile.setHttpUserAgent(UA)
-        self._profile.setUrlRequestInterceptor(_web_interceptor())
-        # file:// 経由でロードしたHTMLからhttps://サムネイルを読み込めるようにする
-        self._profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        # 履歴表示で、落ちたスレのサムネを画像ディスクキャッシュ(file://)から
-        # 出すために必要（カタログHTML自体も一時ファイル=file://から読む）。
-        self._profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
-        self._page    = _DebugPage(self._profile, self._profile)  # page親=profile→warning回避
+        # 共有のプロファイル（off-the-record。https のサムネと、履歴表示の画像キャッシュ
+        # file:// の両方を読める設定 → _shared_web_profile）
+        self._profile = _shared_web_profile()
+        self._page    = _DebugPage(self._profile, self)   # ページはビューの子（プロファイルより先に消える）
         self._channel = QWebChannel(self._page)
         self._bridge  = CatalogBridge(self)
         self._channel.registerObject("bridge", self._bridge)
@@ -16029,14 +16075,9 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         lay.addWidget(tb)
         self._update_page_buttons()
 
-        # off-the-record: ディスクキャッシュなし。file:// のページから
-        # ふたばのサムネ(https)を読むため LocalContentCanAccessRemoteUrls を許可。
-        self._profile = QWebEngineProfile(self)
-        self._profile.setHttpUserAgent(UA)
-        self._profile.setUrlRequestInterceptor(_web_interceptor())
-        self._profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        self._page    = _DebugPage(self._profile, self._profile)
+        # 共有のプロファイル（off-the-record。file:// のページからふたばのサムネを読める → _shared_web_profile）
+        self._profile = _shared_web_profile()
+        self._page    = _DebugPage(self._profile, self)   # ページはビューの子（プロファイルより先に消える）
         self._channel = QWebChannel(self._page)
         self._bridge  = CatalogBridge(self)
         self._channel.registerObject("bridge", self._bridge)
@@ -16434,6 +16475,8 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         self._result = None
         _page   = getattr(self, '_page', None)
         _prof   = getattr(self, '_profile', None)
+        if _is_shared_profile(_prof) or (_prof is not None and _is_default_profile(_prof)):
+            _prof = None            # 共有のプロファイルは消さない（ページだけ片付ける）
         _chan   = getattr(self, '_channel', None)
         _bridge = getattr(self, '_bridge', None)
         self._page = self._profile = self._channel = self._bridge = None
@@ -18483,15 +18526,10 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         lay.addWidget(ctrl)
 
         # ── WebEngine ビュー（画像・WebM 用）────────────────────────────
-        profile = QWebEngineProfile(self)  # off-the-record: ディスクキャッシュなし
-        profile.setHttpUserAgent(UA); profile.setUrlRequestInterceptor(_web_interceptor())
-        # ローカルキャッシュ(file://)からの画像/webm表示と、リモートURLフォールバックの
-        # 両方を許可する（ページのベースURLを file:// にするため両属性が必要）。
-        profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
-        profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        self._view = _ImageWebView(_DebugPage(profile, profile), self)
+        # 共有のプロファイル（off-the-record。ローカルキャッシュ file:// と https の両方を
+        # 読める設定 → _shared_web_profile）。ページはこのタブの子（プロファイルより先に消える）
+        profile = _shared_web_profile()
+        self._view = _ImageWebView(_DebugPage(profile, self), self)
         # 表示を作る部分（レンダラー）が落ちたら、ログに書いて今の画像を出し直す
         self._renderer_watch = _RendererWatch(
             self, self._view.page(),
@@ -18537,14 +18575,9 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         self._ov_host_win = None      # レス表示を付いていかせる親ウインドウ（表示時に決まる）
         res_ov_lay = QVBoxLayout(self._res_overlay_widget)
         res_ov_lay.setContentsMargins(0, 0, 0, 0)
-        res_ov_profile = QWebEngineProfile(self)  # off-the-record
-        res_ov_profile.setHttpUserAgent(UA)
-        res_ov_profile.setUrlRequestInterceptor(_web_interceptor())
-        # file:// 経由でロードしたHTMLからhttps://サムネイルを読み込めるようにする
-        # （これが無いとレス元のサムネイル画像が表示されない）
-        res_ov_profile.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        self._res_overlay_view = QWebEngineView(_DebugPage(res_ov_profile, res_ov_profile), self._res_overlay_widget)
+        # 共有のプロファイル（file:// の HTML から https のサムネを読める → _shared_web_profile）
+        res_ov_profile = _shared_web_profile()
+        self._res_overlay_view = QWebEngineView(_DebugPage(res_ov_profile, self), self._res_overlay_widget)
         # レス表示のレンダラーが落ちた時はログにだけ書く（次の画像で出し直される）
         self._res_ov_renderer_watch = _RendererWatch(
             self, self._res_overlay_view.page(), lambda: "画像タブのレス表示")
