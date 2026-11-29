@@ -128,7 +128,8 @@ import futaba2b_ai as _ai
 from futaba2b_settings import AppSettings, NgFilter
 from futaba2b_html     import (thread_to_html, catalog_to_html, render_res, search_to_html,
                                THREAD_CSS, WEBCHANNEL_JS, QUOTE_IND_JS, is_ng_catalog_entry,
-                               img_cache_root_js as _img_cache_root_js)
+                               img_cache_root_js as _img_cache_root_js,
+                               _aimg_extra_attachments, _is_video as _html_is_video)
 from futaba2b_bridge   import ThreadBridge, CatalogBridge
 from futaba2b_const    import UA, ThemeManager as _TM
 
@@ -161,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.606"
+APP_VER = "0.9.607"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -11634,6 +11635,27 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 + f'<div class="page-footer">レス: {res_count}件 ／ 受信: {new_count}件'
                 f' ／ 最終更新: {now_str} ／ 2BP {APP_VER}</div>')
 
+    def _qt_extra_imgs_html(self, res) -> str:
+        """引用モードの行に出す、あいもげの2枚目からの添付の小さいサムネ（1枚目の後ろに並べる）"""
+        ex = _aimg_extra_attachments(res)
+        if not ex:
+            return ""
+        il = getattr(self, '_img_list', []) or []
+        cls = "qt-thumb qt-thumb-op" if res.is_op else "qt-thumb"
+        out = []
+        for sv, tv, real in ex:
+            ii = next((j for j, e in enumerate(il) if e.get('url') == sv), -1)
+            if _html_is_video(real):
+                click = f"playVideoInline_footer('{sv}');return false;"
+                mid = f"if(event.button===1){{event.preventDefault();playVideoInline_footer('{sv}');}}"
+            else:
+                click = f"openImg('{sv}',{ii});return false;"
+                mid = f"if(event.button===1){{event.preventDefault();openImgBg('{sv}',{ii});}}"
+            out.append(f' <img class="{cls} qt-extra" src="{tv}" loading="lazy"'
+                       f' onclick="{click}" onmousedown="{mid}"'
+                       f' data-full="{sv}" onerror="thumbFB(this)">')
+        return "".join(out)
+
     def _render_quote_mode(self):
         """引用ツリーモード: 返信関係をツリー表示"""
         if not self._thread:
@@ -11683,6 +11705,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
                        f' onmousedown="if(event.button===1){{event.preventDefault();openImgBg(\'{res.image_url}\',{_ii});}}"'
                        f' data-full="{res.image_url}" onerror="thumbFB(this)">'
                        if res.image_url and res.thumb_url else "")
+            img_tag += self._qt_extra_imgs_html(res)   # あいもげの2枚目からの添付
             txt = _esc(_short(res))
             no_str = f'<a class="qt-no" href="#r{no}" onclick="delRes({no},this);return false;">No.{no}</a>'
             _sod = (f'<span class="qt-sod">そうだね{res.sodane}</span>'
@@ -11813,6 +11836,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
                        f' onmousedown="if(event.button===1){{event.preventDefault();openImgBg(\'{res.image_url}\',{_ii});}}"'
                        f' data-full="{res.image_url}" onerror="thumbFB(this)">'
                        if res.image_url and res.thumb_url else "")
+            img_tag += self._qt_extra_imgs_html(res)   # あいもげの2枚目からの添付
             txt = _esc(_short(res))
             no_str = f'<a class="qt-no" href="#r{no}" onclick="delRes({no},this);return false;">No.{no}</a>'
             _sod = (f'<span class="qt-sod">そうだね{res.sodane}</span>'
@@ -11921,6 +11945,13 @@ class ThreadView(_MouseGestureMixin, QWidget):
                             'name': r.image_name,
                             'info': _ext + ' / ' + _fmt(r.file_size_bytes),
                             'is_ul': False})
+            # あいもげの2枚目からの添付も、1枚目の後ろに並べる（返信モードと同じ「[添付n] URL」の行から）。
+            # 動画の添付も webp のサムネを出し、押すと _on_gallery_img が拡張子で動画の窓にする
+            for _sv, _tv, _real in _aimg_extra_attachments(r):
+                _nm = _real.rsplit('/', 1)[-1].split('?', 1)[0]
+                _ext = (_nm.rsplit('.', 1)[-1].upper() if '.' in _nm else '?')
+                out.append({'res': r, 'url': _sv, 'thumb': _tv, 'name': _nm,
+                            'info': _ext + ' / 添付', 'is_ul': False})
             if not _uls:
                 continue
             # 本文からうｐろだの直リン画像を拾う。サイズは分からないので「あぷ」と出す。
