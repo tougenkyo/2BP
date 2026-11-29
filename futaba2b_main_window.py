@@ -1263,7 +1263,8 @@ class MainWindow(QMainWindow):
                 got, err = _aimg.fetch_announcements(self._fetcher.session)
                 if got is None:
                     self._main_thread_call.emit(
-                        lambda e=err: QMessageBox.warning(self, "あいもげの告知", f"告知を取れませんでした。\n{e}"))
+                        lambda e=err: QMessageBox.warning(QApplication.activeModalWidget() or self,
+                                                          "あいもげの告知", f"告知を取れませんでした。\n{e}"))
                     return
                 _aimg.mark_announcements_seen(got)
                 self._main_thread_call.emit(lambda g=got: self._open_aimg_announcements(g, select_id))
@@ -1279,11 +1280,16 @@ class MainWindow(QMainWindow):
                 old.close()
         except RuntimeError:
             pass
-        dlg = AimgAnnouncementsDialog(anns, self, select_id=select_id)
+        # 設定の窓（止める窓）から開いた時は、その窓を親にする。メインの窓を親にすると
+        # 設定の窓の後ろに出て、設定の窓を閉じるまで見えず触れなかった
+        parent = QApplication.activeModalWidget() or self
+        dlg = AimgAnnouncementsDialog(anns, parent, select_id=select_id)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.setModal(False)
         self._aimg_ann_dlg = dlg
         dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _toggle_aimg_banner_bottom(self, bottom: bool):
         """あいもげの支援バナーを、カタログ・スレの下に出すか上に出すか。開いているカタログを
