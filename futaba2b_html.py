@@ -804,6 +804,17 @@ function _computeQuotedBy() {
     });
     var _idxByNo = {};
     _info.forEach(function(o, i) { if (o.no >= 0) _idxByNo[o.no] = i; });
+    /* スレ内の通し番号（レスの頭の .rsc）→ No.。あいもげの「>>138」は通し番号で引用するので、
+       そのNo.のレスが無い小さい数はこれで引用先を決める */
+    var _noBySeq = {};
+    _allRes.forEach(function(el) {
+        var im2 = (el.id || '').match(/^r(\\d+)$/);
+        var rs = el.querySelector('.header .rsc');
+        if (im2 && rs) {
+            var sq = parseInt((rs.textContent || '').trim());
+            if (!isNaN(sq) && !(sq in _noBySeq)) _noBySeq[sq] = parseInt(im2[1]);
+        }
+    });
     /* OP(0レス目)のレス番号。スレ画/スレあき の被引用集計に使う */
     var _opEl = document.querySelector('.res.op');
     var _opNo = _opEl ? parseInt((_opEl.id || '').slice(1)) : -1;
@@ -822,6 +833,7 @@ function _computeQuotedBy() {
             var m2 = (a.getAttribute('href') || '').match(/#r(\\d+)/);
             if (!m2) return;
             var tgt = parseInt(m2[1]);
+            if (!(tgt in _idxByNo) && tgt > 0 && tgt < 100000 && (tgt in _noBySeq)) tgt = _noBySeq[tgt];
             if (!quotedBy[tgt]) quotedBy[tgt] = [];
             if (quotedBy[tgt].indexOf(myNo) < 0) quotedBy[tgt].push(myNo);
         });
@@ -1690,6 +1702,17 @@ function _rebuildQuoteIndicators() {
     });
     var _idxByNo = {};
     _info.forEach(function(o, i) { if (o.no >= 0) _idxByNo[o.no] = i; });
+    /* スレ内の通し番号（レスの頭の .rsc）→ No.。あいもげの「>>138」は通し番号で引用するので、
+       そのNo.のレスが無い小さい数はこれで引用先を決める */
+    var _noBySeq = {};
+    _allRes.forEach(function(el) {
+        var im2 = (el.id || '').match(/^r(\\d+)$/);
+        var rs = el.querySelector('.header .rsc');
+        if (im2 && rs) {
+            var sq = parseInt((rs.textContent || '').trim());
+            if (!isNaN(sq) && !(sq in _noBySeq)) _noBySeq[sq] = parseInt(im2[1]);
+        }
+    });
     // OP(0レス目)のレス番号。スレ画/スレあき の被引用集計に使う
     var _opEl = document.querySelector('.res.op');
     var _opNo = _opEl ? parseInt((_opEl.id || '').slice(1)) : -1;
@@ -1709,6 +1732,7 @@ function _rebuildQuoteIndicators() {
             var m2 = (a.getAttribute('href') || '').match(/#r(\\d+)/);
             if (!m2) return;
             var tgt = parseInt(m2[1]);
+            if (!(tgt in _idxByNo) && tgt > 0 && tgt < 100000 && (tgt in _noBySeq)) tgt = _noBySeq[tgt];
             if (!quotedBy[tgt]) quotedBy[tgt] = [];
             if (quotedBy[tgt].indexOf(myNo) < 0) quotedBy[tgt].push(myNo);
         });
@@ -2042,6 +2066,46 @@ def _apply_uploaders(text: str, uploaders: list,
         result.append(text[pos:])
     return result if result else [text]
 
+# ── あいもげの2枚目からの添付 ────────────────────────────────────────────────
+# あいもげのレスは添付を複数持てるが、2BP のレス（ResData）は画像を1つしか持たないので、
+# 2枚目からは本文の後ろに「[添付n] 元の画像の URL」の行で入れている（futaba2b_aimg._extra_lines）。
+# 描く時にその行を拾ってサムネにし、1枚目の横に並べる（行は本文には出さない）。
+_AIMG_EXTRA_RE = re.compile(r"^\[添付\d+\] (https://storage\.nijiurachan\.net/\S+)\s*$", re.M)
+_AIMG_EXTRA_HTML_RE = re.compile(
+    r"(?:<br\s*/?>)?[ \t]*\[添付\d+\][ \t]*https://storage\.nijiurachan\.net/[^\s<\"']+", re.I)
+_AIMG_SLUG_RE = re.compile(r"nijiurachan\.net/b/([A-Za-z0-9_-]+)/")
+
+
+def _aimg_extra_attachments(res) -> list:
+    """あいもげのレスの2枚目からの添付 → [(元の画像の URL, サムネの URL, 本当の置き場の URL)]。
+    どちらの URL も、1枚目と同じく 2BP の中の形（読み込みの差し替えで本物へ回る）にする。
+    サムネは置き場の決まり（attachments/…/名前.拡張子 → thumbnails/…/名前.webp）で作り、
+    読めなければ元の画像を出す（描く側の onerror）"""
+    txt = getattr(res, "comment_text", "") or ""
+    if "[添付" not in txt:
+        return []
+    reals = [m.group(1) for m in _AIMG_EXTRA_RE.finditer(txt)]
+    if not reals:
+        return []
+    m = _AIMG_SLUG_RE.search(getattr(res, "image_url", "") or getattr(res, "thumb_url", "") or "")
+    slug = m.group(1) if m else ""
+    out = []
+    for real in reals:
+        th_real = re.sub(r"\.[A-Za-z0-9]+(?=$|\?)", ".webp",
+                         real.replace("/attachments/", "/thumbnails/", 1), count=1)
+        if slug:
+            from futaba2b_aimg import to_virtual_image
+            out.append((to_virtual_image(real, slug, "src"), to_virtual_image(th_real, slug, "thumb"), real))
+        else:
+            out.append((real, th_real, real))
+    return out
+
+
+def _strip_aimg_extra_lines(com_html: str) -> str:
+    """本文の HTML から「[添付n] URL」の行を外す（サムネにして横に出すので）"""
+    return _AIMG_EXTRA_HTML_RE.sub("", com_html or "")
+
+
 # 画像/動画ファイル名引用パターン: >1234567890.jpg など
 # ── レス毎ホットパス用の事前コンパイル済みパターン ──────────────────────────
 _QT_NO_RE     = re.compile(r"^>+(No\.)?(\d+)\s*$")
@@ -2222,15 +2286,25 @@ def _comment_html(raw_html: str, _uploaders: list = None,
                     if yt_m:
                         vid = yt_m.group(1)
                         thumb = f"https://img.youtube.com/vi/{vid}/mqdefault.jpg"
+                        # YouTube のページは動画の窓（QMediaPlayer）では再生できないので、
+                        # <a> のリンクと同じく openUrl（ふだんのブラウザ）で開く
                         parts.append(
-                            f'<a href="{eu}" onclick="playVideoInline_footer(\'{eu}\');return false;">'
+                            f'<a href="{eu}" onclick="openUrl(\'{eu}\');return false;">'
                             f'{eu}</a>'
                             f'<br><img class="yt-thumb" src="{thumb}" '
                             f'onerror="this.style.display=\'none\'" '
-                            f'onclick="playVideoInline_footer(\'{eu}\');return false;">')
-                    else:
+                            f'onclick="openUrl(\'{eu}\');return false;">')
+                    elif _is_video(seg):
+                        # 動画のファイル（mp4・webm など）だけ動画の窓で再生する
                         parts.append(
                             f'<a href="{eu}" onclick="playVideoInline_footer(\'{eu}\');return false;">'
+                            f'{eu}</a>')
+                    else:
+                        # それ以外は <a> のリンクと同じく openUrl（ふたば・あいもげのスレはタブで開き、
+                        # ほかはふだんのブラウザ）。以前はどの URL も動画の窓に渡していて、
+                        # 本文の URL が素の文字のあいもげでは、別スレの URL を押すと動画の窓が開いていた
+                        parts.append(
+                            f'<a href="{eu}" onclick="openUrl(\'{eu}\');return false;">'
                             f'{eu}</a>')
                 else:
                     for chunk in _apply_uploaders(seg, _uploaders,
@@ -2639,12 +2713,41 @@ def render_res(res, is_op: bool, img_list: list, uploaders: list = None,
                 f'</div>'
             )
 
+    # ── あいもげの2枚目からの添付: サムネを1枚目の横に並べる ──
+    # （本文の後ろの「[添付n] URL」の行から作り、その行は本文には出さない。返信は .content の
+    #   横並び、スレ本文はサムネの左寄せで、どちらも1枚目の右へ並ぶ）
+    _extras = _aimg_extra_attachments(res)
+    if _extras:
+        _box = 250 if is_op else 125
+        for _src_v, _th_v, _real in _extras:
+            _xi = len(img_list)
+            img_list.append({"url": _src_v, "name": _real.rsplit("/", 1)[-1].split("?", 1)[0],
+                             "res_no": no, "comment": ""})
+            _es, _et = _e(_src_v), _e(_th_v)
+            _lim = f'style="max-width:{_box}px;max-height:{_box}px;width:auto;height:auto"'
+            if _is_video(_real):
+                img_html += (
+                    f'<div class="thumb video-thumb aimg-extra" data-video="{_es}" data-poster="{_et}"'
+                    f' onclick="playVideoInline_footer(\'{_es}\')">'
+                    f'<img src="{_et}" {_lim} loading="lazy">'
+                    f'<span class="play-btn">&#9654;</span></div>')
+            else:
+                img_html += (
+                    f'<div class="thumb aimg-extra">'
+                    f'<img src="{_et}" {_lim} loading="lazy" data-full="{_es}" '
+                    f'onerror="this.onerror=null;this.src=this.getAttribute(\'data-full\')" '
+                    f'onclick="openImg(\'{_es}\',{_xi})" '
+                    f'onmousedown="if(event.button===1){{event.preventDefault();openImgBg(\'{_es}\',{_xi});}}">'
+                    f'</div>')
+
     # ── コメント: 削除レスは削除理由とレス内容を分離 ──
     if res.is_deleted and getattr(res, "deleted_preserved", False):
         # 削除で本文がサーバから消えたが、削除前の本文を保持している。
         # 本文をフル整形(引用色・リンク等)で表示し、先頭に削除理由バッジを付す。
         _reason = getattr(res, "deleted_reason", "") or "削除済み"
         _com_html = res.comment_html or ""
+        if _extras:
+            _com_html = _strip_aimg_extra_lines(_com_html)
         if ng_filter is not None:
             _com_html = _apply_replace_to_html(_com_html, ng_filter)
         _body_com = _comment_html(_com_html, _uploaders=uploaders,
@@ -2682,6 +2785,8 @@ def render_res(res, is_op: bool, img_list: list, uploaders: list = None,
         com = _reason_part + (f'<br>{_body_part}' if _body_part else "")
     else:
         com_html = res.comment_html or ""
+        if _extras:
+            com_html = _strip_aimg_extra_lines(com_html)   # サムネにしたので本文からは外す
         # 置換/芝刈り置換NGをテキストノードのみに適用
         if ng_filter is not None:
             com_html = _apply_replace_to_html(com_html, ng_filter)

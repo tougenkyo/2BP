@@ -161,7 +161,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.605"
+APP_VER = "0.9.606"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7556,8 +7556,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self.setAcceptDrops(True)  # D&Dでログファイルを開けるようにする
 
         # ブリッジ接続
-        self._bridge.quote_no_requested.connect(
-            lambda no: self.open_reply_window.emit(no, f">No.{no}\n"))
+        def _quote_no(no):
+            no = self._resolve_quote_no(no)
+            self.open_reply_window.emit(no, f">No.{no}\n")
+        self._bridge.quote_no_requested.connect(_quote_no)
         self._bridge.quote_comment_requested.connect(self._quote_comment)
         self._bridge.quote_img_requested.connect(self._quote_img)
         self._bridge.quote_idip_requested.connect(self._quote_idip)
@@ -7637,6 +7639,20 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._view.loadFinished.connect(lambda _: self.apply_scroll_count_setting())
         self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._view.customContextMenuRequested.connect(self._on_thread_context_menu)
+
+    def _resolve_quote_no(self, no: int) -> int:
+        """引用の番号 → レスの No.。そのNo.のレスが無く、スレ内の通し番号（res_idx）に当たる
+        小さい数なら、そのレスの No. にする（あいもげの「>>138」は通し番号で引用する）"""
+        try:
+            no = int(no)
+        except (TypeError, ValueError):
+            return no
+        th = getattr(self, "_thread", None)
+        rl = list(getattr(th, "res_list", None) or [])
+        if not rl or any(r.no == no for r in rl) or not (0 < no < 100000):
+            return no
+        r = next((x for x in rl if int(getattr(x, "res_idx", 0) or 0) == no and not x.is_op), None)
+        return int(r.no) if r is not None else no
 
     def _play_video(self, url: str):
         """MP4/WebM 動画を VideoPlayerWindow（独立ウィンドウ）で再生"""
@@ -10013,13 +10029,31 @@ class ThreadView(_MouseGestureMixin, QWidget):
         return p;
     }
 
-    function showNo(no, x, y, fromEl) {
+    /* レスの要素。No. で見つからない小さい数は、スレ内の通し番号（レスの頭の .rsc）として探す。
+       あいもげでは「>>138」のように通し番号で引用する（No. ではない）ので、そのままでは
+       引用元が見つからずポップアップが出なかった。ふたばでも「>>12」なら12番目のレスを出す */
+    function _resEl(no) {
         var s = document.getElementById('r' + no);
+        if (s) return s;
+        if (no > 0 && no < 100000) {
+            var rs = document.querySelectorAll('.res[id^="r"] > .header > .rsc, .res[id^="r"] .header .rsc');
+            for (var i = 0; i < rs.length; i++) {
+                if ((rs[i].textContent || '').trim() === String(no)) {
+                    var el = rs[i].closest('.res[id^="r"]');
+                    if (el) return el;
+                }
+            }
+        }
+        return null;
+    }
+    window._resEl = _resEl;
+    function showNo(no, x, y, fromEl) {
+        var s = _resEl(no);
         if (s) showEl([s], x, y, fromEl);
         else showMsg('引用元はありません', x, y, fromEl);
     }
     function showNos(nos, x, y, fromEl) {
-        var ss = nos.map(function(n) { return document.getElementById('r' + n); }).filter(Boolean);
+        var ss = nos.map(function(n) { return _resEl(n); }).filter(Boolean);
         if (ss.length) showEl(ss, x, y, fromEl);
         else showMsg('引用元はありません', x, y, fromEl);
     }
