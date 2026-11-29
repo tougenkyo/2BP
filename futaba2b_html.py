@@ -660,6 +660,24 @@ body.cat-text-right .entry-title {
     padding: 0 3px 2px; line-height: 1.1;
 }
 .res-new { color: #cc1105; font-weight: bold; }
+/* あいもげ: 動画のスレの印（サイトと同じくサムネの右上）・総合の板のアイコン・レス数の下のタグ */
+.cat-badge-video {
+    position: absolute; top: 1px; right: 1px; z-index: 2; pointer-events: none;
+    background: rgba(0,0,0,.5); border-radius: 3px; padding: 1px 2px; line-height: 0;
+}
+.cat-badge-video.below { top: 15px; }
+.cat-badge-video svg { width: 11px; height: 11px; fill: #fff; display: block; }
+.cat-board-icon { width: 14px; height: 14px; object-fit: contain; margin-left: auto; align-self: center; }
+.entry-tags {
+    display: flex; flex-wrap: wrap; gap: 2px; padding: 0 3px 3px;
+    max-height: 2.7em; overflow: hidden;
+}
+.entry-tags span {
+    font-size: 7pt; line-height: 1.25; padding: 0 3px; border-radius: 2px;
+    background: rgba(0,0,0,.07); color: #555; white-space: nowrap;
+}
+.entry-tags span.tag-r18 { background: #cc1105; color: #fff; }
+body.cat-text-right .entry-tags { display: none; }   /* 文字位置=右は1行に並ぶので出さない */
 .entry.red-thread { border: 2px solid #cc1105; }
 .entry.red-thread .entry-title { color: #cc1105; font-weight: bold; }
 /* 検索セクション: flex と grid 両対応 */
@@ -3193,8 +3211,10 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
                      history_mode: bool = False,
                      self_post_section: bool = False,
                      text_right: bool = False,
-                     anim_gif: bool = False) -> str:
+                     anim_gif: bool = False,
+                     show_tags: bool = False) -> str:
     """
+    show_tags: True なら、あいもげのスレのタグ（e.disp_tags）をレス数の下に出す
     anim_gif: True なら、動く GIF のスレ（e.anim_url があるスレ）は元の画像をセルに出して動かす
               （大きさはサムネと同じに抑える。オンマウス拡大などは今までどおり thumb_url）
     search_sections: None | (matched_list, unmatched_list)
@@ -3353,6 +3373,14 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
                 _btt = _e(_em) or ("R-18 画像を許したスレ" if _bt == "R18" else "ID")
                 _thumb_badge = f'<span class="cat-badge {_bc}" title="{_btt}">{_bt}</span>'
 
+        # あいもげの動画のスレ: サイトと同じくサムネの右上に「動画」の印（メール欄/IDの印があればその下）
+        _video_mark = ''
+        if getattr(e, 'is_video', False) and tu:
+            _video_mark = (
+                f'<span class="cat-badge-video{" below" if _thumb_badge else ""}" title="動画">'
+                '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10'
+                'a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z"/></svg></span>')
+
         # 隔離スレは右下にオレンジの隔離バッジを表示
         # （履歴表示では隔離合成そのものを行わないため出さない。右下は自書バッジが使う）
         _quar_badge = ''
@@ -3399,19 +3427,32 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
         # 右クリックの「スレ文をコピー」「スレ文からNGワード」用に本文を持たせる。
         # mode=json のOP本文が無い板・スレでは件名で代用する。
         _com_attr = _e((getattr(e, 'op_comment', '') or e.title or "")[:1000])
+        # 総合（全板）の時だけ: レス数の右に、どの板のスレかのアイコン（右寄せ。読めなければ消す）
+        _bi = getattr(e, 'board_icon', '') or ''
+        _board_icon = (f'<img class="cat-board-icon" src="{_e(_bi)}" alt="{_e(e.board_label or "")}" '
+                       f'title="{_e(e.board_label or "")}" loading="lazy" '
+                       f'onerror="this.style.display=\'none\'">' if _bi else '')
+        # あいもげのタグ（レス数の下。R18 は赤）
+        _tags_html = ''
+        _dt = getattr(e, 'disp_tags', None) or []
+        if show_tags and _dt:
+            _tags_html = ('<div class="entry-tags">' + "".join(
+                f'<span class="{"tag-r18" if t.upper().replace("-", "") == "R18" else ""}">{_e(t)}</span>'
+                for t in _dt if str(t).strip()) + '</div>')
         return (
             f'<div class="{ecls}"{style_attr} data-url="{url}" '
             f'data-com="{_com_attr}" '
             f'onclick="handleCatClick(\'{url}\',event)" '
             f'onmousedown="handleCatMouseDown(\'{url}\',event)"'
             f'{_hover_attrs}>' +
-            f'<div class="entry-img">{img_elem}{_thumb_badge}{_quar_badge}'
+            f'<div class="entry-img">{img_elem}{_thumb_badge}{_video_mark}{_quar_badge}'
             f'{_dead_badge}{_cache_badge}{_self_badge}</div>' +
             f'<div class="entry-title"{_title_style}>{_e(title)}</div>' +
             (f'<div class="entry-ngnote" title="{_e(note)}">{_e(note)}</div>'
              if note else '') +
             f'<div class="entry-foot"><span>{_rc_disp}</span><span>{delta_s}</span>'
-            f'{_email_badge}</div>' +
+            f'{_email_badge}{_board_icon}</div>' +
+            _tags_html +
             f'</div>'
         )
 

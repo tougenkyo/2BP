@@ -183,6 +183,14 @@ class CatalogEntry:
     # （サムネは止まった絵なので。オンマウス拡大・NG画像の照合は今までどおり thumb_url）。
     # あいもげはカタログの添付（kind=animated）、ふたばは板の mode=json（ext=.gif）から入れる
     anim_url: str = ""
+    # あいもげのカタログのセルに出す物（v0.9.609）:
+    #   is_video   … スレ画が動画（サイトと同じく右上に「動画」の印）
+    #   disp_tags  … セルのレス数の下に出すタグ（総合でも板の名前は入れない。tags は板の名前入り）
+    #   board_icon / board_label … 総合（全板）の時だけ、レス数の右に出す板のアイコンと名前
+    is_video: bool = False
+    disp_tags: list = field(default_factory=list)
+    board_icon: str = ""
+    board_label: str = ""
 
 
 # ── 板内検索（ふたばの検索モード mode=search）───────────────────────────────

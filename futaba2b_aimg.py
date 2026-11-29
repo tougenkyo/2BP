@@ -246,6 +246,32 @@ def board_list() -> list:
     return list(DEFAULT_BOARDS)
 
 
+_icon_cache: dict = {"mtime": None, "map": {}}
+
+
+def board_icon(slug: str) -> str:
+    """板のアイコンの URL（GET /boards の presentation.imageUrl。総合のカタログでスレの板を見せる）。
+    控えに無い・空の時は、サイトの決まり assets/icon_board-{板}.webp（無ければ描く側で消す）"""
+    try:
+        mt = BOARDS_FILE.stat().st_mtime
+    except OSError:
+        mt = None
+    if mt != _icon_cache["mtime"]:
+        mp = {}
+        try:
+            data = json.loads(BOARDS_FILE.read_text(encoding="utf-8"))
+            for b in data.get("boards") or []:
+                u = str(((b.get("presentation") or {}).get("imageUrl")) or "")
+                p = urllib.parse.urlsplit(u)
+                host = (p.hostname or "").lower()
+                if p.scheme == "https" and (host == "nijiurachan.net" or host.endswith(".nijiurachan.net")):
+                    mp[b.get("slug")] = u
+        except Exception:
+            pass
+        _icon_cache["mtime"], _icon_cache["map"] = mt, mp
+    return _icon_cache["map"].get(slug) or f"{SITE}/assets/icon_board-{slug}.webp"
+
+
 def refresh_board_list(session) -> bool:
     """GET /boards を取って控えを更新する（次の起動から使う）。"""
     try:
@@ -1236,6 +1262,9 @@ def fetch_catalog(fetcher, board, sort: int = 0):
             life = (exp - _c).total_seconds() if _c is not None else 0
             is_red = left < 3600 or (life > 0 and left < life * 0.1)
         tags = tag_names(t)
+        disp_tags = list(tags)          # セルに出すタグ（板の名前は入れない）
+        is_video = bool(a) and (str(a.get("kind") or "") == "video"
+                                or str(a.get("mime") or "").lower().startswith("video/"))
         if mix:
             # どの板のスレかをタグの頭に入れる（ホバーに出る・検索欄で板名でも絞れる）
             tags = [board_name(rs)] + tags
@@ -1249,7 +1278,11 @@ def fetch_catalog(fetcher, board, sort: int = 0):
             is_red=is_red,
             # ホバーの本文の頭にタグを出す（セルの文字・NG は今まで通り title）
             op_comment=("".join(f"［{x}］" for x in tags) + "\n" if tags else "") + text,
-            board=_boards.get(rs, board) if mix else board, tags=tags, anim_url=anim))
+            board=_boards.get(rs, board) if mix else board, tags=tags, anim_url=anim,
+            is_video=is_video, disp_tags=disp_tags,
+            # 総合（全板）の時だけ、どの板のスレかをアイコンで出す（GET /boards の板の画像）
+            board_icon=(board_icon(rs) if mix else ""),
+            board_label=(board_name(rs) if mix else "")))
     if sort == 4:       # 少順（API は多い順だけなので逆にする）
         entries.reverse()
     for rs, pl in pairs.items():

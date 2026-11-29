@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.608"
+APP_VER = "0.9.609"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -15804,6 +15804,9 @@ class CatalogView(_MouseGestureMixin, QWidget):
                             hover_comment=getattr(self._settings, "catalog_hover_comment", False),
                             # 動く GIF（あいもげは既定で動かす・ふたばは既定で止めたまま）
                             anim_gif=self._catalog_anim_gif(),
+                            # あいもげのタグをレス数の下に（設定［あいもげ］・既定は出す）
+                            show_tags=bool(self._board is not None and _aimg.is_aimg_board(self._board)
+                                           and getattr(self._settings, "aimg_catalog_tags", True)),
                             show_email=False,  # カタログのメール内容バッジ（フッタ）は常に非表示
                             show_badge=getattr(self._settings, "catalog_show_mail_badge", True),
                             # 履歴表示は隔離合成もID最下部送りも行わない
