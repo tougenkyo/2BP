@@ -6182,6 +6182,7 @@ class MainWindow(QMainWindow):
                  "aimg_banner_hidden", "aimg_thread_banner_hidden", "aimg_banner_bottom")
         _before = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         _ai_before = bool(getattr(s, "ai_summary_enabled", False))
+        _ulv_before = bool(getattr(s, "ul_video_thumb", False))
         # カタログの見え方の設定（変えたら開いているカタログを描き直す。既定が入の物は True で読む）
         _gif_keys = ("catalog_gif_anim", "aimg_catalog_gif_anim", "aimg_catalog_tags",
                      "aimg_catalog_board_icon")
@@ -6218,6 +6219,14 @@ class MainWindow(QMainWindow):
                 try:
                     if hasattr(v, "apply_ai_summary"):
                         v.apply_ai_summary()
+                except RuntimeError:
+                    pass
+        if bool(getattr(s, "ul_video_thumb", False)) and not _ulv_before:
+            # あぷの動画のサムネを作る設定を入れた → 開いているスレの「▶」の絵をすぐ頼み直す
+            for v in self._all_thread_views():
+                try:
+                    if hasattr(v, "rescan_ul_video_thumbs"):
+                        v.rescan_ul_video_thumbs()
                 except RuntimeError:
                     pass
 

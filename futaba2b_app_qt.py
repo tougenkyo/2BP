@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.610"
+APP_VER = "0.9.611"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -8245,6 +8245,12 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 "if(document.body)document.body.insertAdjacentHTML('afterbegin',h);})("
                 + _json.dumps(h, ensure_ascii=False) + "," + ("true" if ensure else "false")
                 + ");\n")
+
+    def rescan_ul_video_thumbs(self) -> None:
+        """あぷの動画のサムネを作る設定を入れた → 今のページの「▶」の絵を頼み直す。
+        ページは一度頼んだ動画を覚えている（_ulvAsked）ので、それを空にしてから見張りを入れ直す
+        （見えている物はすぐ頼まれる。ページを読み直さないので位置もそのまま）"""
+        _safe_run_js(self._view, "window._ulvAsked={};\n" + _UL_VTHUMB_JS)
 
     def apply_ai_summary(self) -> None:
         """要約が届いた・設定を変えた → 今のページに反映する（読み込み中なら読み終わりで入る）"""
