@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.611"
+APP_VER = "0.9.612"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2358,6 +2358,198 @@ def _hover_cursor_pos():
     """カーソルの画面上の位置（_HoverWatch 用。確認で差し替えられるよう関数にしておく）"""
     from PySide6.QtGui import QCursor
     return QCursor.pos()
+
+
+def _anim_kind(data: bytes) -> str:
+    """動くかもしれない画像の種類（gif / webp / apng）。違えば空。
+    コマが2つ以上あるかは _anim_frame_count で見る（1コマの GIF はよくある）"""
+    if not data:
+        return ""
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and b"ANIM" in data[12:4096]:
+        return "webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        a = data.find(b"acTL", 8, 1 << 16)
+        i = data.find(b"IDAT", 8)
+        if a != -1 and (i == -1 or a < i):
+            return "apng"
+    return ""
+
+
+def _anim_frame_count(data: bytes, kind: str) -> int:
+    """コマの数（裏のスレッドから呼んでよい）。読めなければ 0"""
+    try:
+        if kind in ("gif", "webp"):
+            from PySide6.QtGui import QImageReader
+            from PySide6.QtCore import QBuffer, QByteArray
+            buf = QBuffer()
+            buf.setData(QByteArray(data))
+            buf.open(QBuffer.OpenModeFlag.ReadOnly)
+            r = QImageReader(buf, kind.encode())
+            n = r.imageCount()
+            buf.close()
+            return int(n)
+        if kind == "apng":
+            import io as _io
+            from PIL import Image
+            with Image.open(_io.BytesIO(data)) as im:
+                return int(getattr(im, "n_frames", 1) or 1)
+    except Exception:
+        pass
+    return 0
+
+
+def _anim_hover_info(data: bytes):
+    """オンマウス拡大で動かす画像なら (data, 種類)、止まった絵なら None（裏のスレッドで呼ぶ）"""
+    kind = _anim_kind(data)
+    if kind and _anim_frame_count(data, kind) > 1:
+        return (bytes(data), kind)
+    return None
+
+
+class _HoverAnim(QObject):
+    """オンマウス拡大の窓（QLabel）で、動く画像（GIF・動く WebP・APNG）を動かす係。
+
+    GIF と WebP は QMovie（コマはその都度読む）。APNG は Qt が動かせないので Pillow で
+    1コマずつ取り出して出す。どちらも max_w × max_h に収まるよう縮める。
+    窓を閉じる時は stop() を呼ぶ（コマの更新を止めて、持っている画像を手放す）。"""
+    APNG_MIN_MS = 20
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._movie = None
+        self._buf = None
+        self._label = None
+        self._pil = None
+        self._pil_i = 0
+        self._pil_size = None
+        self._timer = None
+        self._up = False
+
+    @staticmethod
+    def _fit(w: int, h: int, max_w: int, max_h: int, upscale: bool = False):
+        if w <= 0 or h <= 0:
+            return max(1, min(w, max_w)), max(1, min(h, max_h))
+        k = min(max_w / w, max_h / h)
+        if not upscale:
+            k = min(1.0, k)
+        return max(1, int(w * k)), max(1, int(h * k))
+
+    def start(self, label, data: bytes, kind: str, max_w: int, max_h: int,
+              upscale: bool = False) -> bool:
+        """label で動かし始める。最初のコマを出した所で True（動かせなければ False）。
+        upscale: 小さい画像も上限まで広げる（カタログの拡大はサムネを 250px に広げて出すので合わせる）"""
+        self.stop()
+        self._up = upscale
+        try:
+            if kind in ("gif", "webp"):
+                return self._start_movie(label, data, kind, max_w, max_h)
+            if kind == "apng":
+                return self._start_apng(label, data, max_w, max_h)
+        except Exception as e:
+            print(f"[拡大] 動く画像を出せません: {e}")
+            self.stop()
+        return False
+
+    def _start_movie(self, label, data, kind, max_w, max_h) -> bool:
+        from PySide6.QtGui import QMovie
+        from PySide6.QtCore import QBuffer, QByteArray
+        buf = QBuffer(self)
+        buf.setData(QByteArray(data))
+        buf.open(QBuffer.OpenModeFlag.ReadOnly)
+        mv = QMovie(buf, kind.encode(), self)
+        if not mv.isValid():
+            buf.close(); buf.deleteLater(); mv.deleteLater()
+            return False
+        mv.setCacheMode(QMovie.CacheMode.CacheNone)
+        mv.jumpToFrame(0)
+        sz = mv.currentImage().size()
+        w, h = self._fit(sz.width(), sz.height(), max_w, max_h, self._up)
+        if (w, h) != (sz.width(), sz.height()):
+            from PySide6.QtCore import QSize
+            mv.setScaledSize(QSize(w, h))
+            mv.jumpToFrame(0)
+        self._movie, self._buf, self._label = mv, buf, label
+        label.setMovie(mv)
+        mv.start()
+        return True
+
+    def _start_apng(self, label, data, max_w, max_h) -> bool:
+        import io as _io
+        from PIL import Image
+        im = Image.open(_io.BytesIO(data))
+        if int(getattr(im, "n_frames", 1) or 1) < 2:
+            im.close()
+            return False
+        self._pil, self._pil_i, self._label = im, 0, label
+        self._pil_size = self._fit(im.width, im.height, max_w, max_h, self._up)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._apng_next)
+        self._apng_show()
+        return True
+
+    def _apng_show(self) -> None:
+        from PySide6.QtGui import QImage, QPixmap
+        im = self._pil
+        if im is None or self._label is None:
+            return
+        try:
+            im.seek(self._pil_i)
+            fr = im.convert("RGBA")
+            if fr.size != self._pil_size:
+                fr = fr.resize(self._pil_size, 2)    # 2 = BILINEAR
+            raw = fr.tobytes("raw", "RGBA")
+            q = QImage(raw, fr.width, fr.height, fr.width * 4,
+                       QImage.Format.Format_RGBA8888).copy()
+            self._label.setPixmap(QPixmap.fromImage(q))
+            dur = int(im.info.get("duration", 100) or 100)
+        except Exception as e:
+            print(f"[拡大] APNG のコマを読めません: {e}")
+            self._timer.stop()
+            return
+        self._timer.start(max(self.APNG_MIN_MS, dur))
+
+    def _apng_next(self) -> None:
+        im = self._pil
+        if im is None:
+            return
+        n = int(getattr(im, "n_frames", 1) or 1)
+        self._pil_i = (self._pil_i + 1) % max(1, n)
+        self._apng_show()
+
+    def stop(self) -> None:
+        mv, buf = self._movie, self._buf
+        self._movie = self._buf = None
+        if mv is not None:
+            try:
+                mv.stop()
+                if self._label is not None and self._label.movie() is mv:
+                    self._label.clear()
+            except RuntimeError:
+                pass
+            mv.deleteLater()
+        if buf is not None:
+            try:
+                buf.close()
+            except RuntimeError:
+                pass
+            buf.deleteLater()
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer.deleteLater()
+            self._timer = None
+        if self._pil is not None:
+            try:
+                self._pil.close()
+            except Exception:
+                pass
+            self._pil = None
+        self._label = None
+
+    def active(self) -> bool:
+        return self._movie is not None or self._pil is not None
 
 
 class _HoverWatch(QObject):
@@ -12669,6 +12861,11 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 data = fetcher.fetch_image_bytes(_u)
                 if not data or _s != getattr(self, "_hz_seq", 0):
                     return          # 読めない・待っている間に別の画像へ移った
+                # 動く画像（2コマ以上の GIF・WebP・APNG）は、そのまま渡して窓で動かす
+                _an = _anim_hover_info(data)
+                if _an is not None:
+                    self._hz_ready.emit(_an + (_mw, _mh), _s)
+                    return
                 from PySide6.QtGui import QImage
                 img = QImage.fromData(data)
                 if img.isNull():
@@ -12692,7 +12889,21 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # 別のアプリへ移った時は、ページ側の blur の知らせで閉じる（_THREAD_HOVER_ZOOM_JS）
         from PySide6.QtGui import QPixmap, QCursor
         p = self._hz_popup_widget()
-        p.setPixmap(QPixmap.fromImage(img))
+        _an = self._hz_anim_obj()
+        _an.stop()
+        if isinstance(img, tuple):
+            # 動く画像: (data, 種類, 幅の上限, 高さの上限)
+            if not _an.start(p, img[0], img[1], img[2], img[3]):
+                from PySide6.QtGui import QImage
+                q = QImage.fromData(img[0])
+                if q.isNull():
+                    return
+                if q.width() > img[2] or q.height() > img[3]:
+                    q = q.scaled(img[2], img[3], Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+                p.setPixmap(QPixmap.fromImage(q))
+        else:
+            p.setPixmap(QPixmap.fromImage(img))
         # adjustSize() は窓（トップレベル）の大きさを画面の 2/3 までに抑えるので、
         # 縦長の画像だと窓が画像より小さくなり、上下が切れていた。画像＋枠の大きさにする
         p.resize(p.sizeHint())
@@ -12733,10 +12944,20 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._on_img_hover_leave()
         _safe_run_js(getattr(self, "_view", None), "window._hzReset&&window._hzReset()")
 
+    def _hz_anim_obj(self) -> "_HoverAnim":
+        a = getattr(self, "_hz_anim", None)
+        if a is None:
+            a = _HoverAnim(self)
+            self._hz_anim = a
+        return a
+
     def _hz_hide_popup(self):
         w = getattr(self, "_hz_watch", None)
         if w is not None:
             w.stop()
+        a = getattr(self, "_hz_anim", None)
+        if a is not None:
+            a.stop()
         p = getattr(self, "_hz_popup", None)
         if p is not None:
             p.hide()
@@ -13879,6 +14100,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
     _cat_ng_img_ready   = Signal(str, str, int, str, str)  # スレ画NG登録 (本画像URL, md5, size, 説明, dhash)
     _entries_ready = Signal(list)   # スレッド→UI の安全な橋渡し
     _hover_img_ready  = Signal(bytes, object, int)  # (img_data, cursor_pos, hover_seq) BG→UI
+    _hover_anim_ready = Signal(object, object, int)  # ((data, 種類), cursor_pos, hover_seq) 動く元の画像 BG→UI
     error_band_changed = Signal(str)  # 通信エラー赤帯（text=詳細, ""=解除）をスレタブへ伝播
     quar_nos_changed   = Signal(object)  # 隔離スレNo集合が更新された（スレタブのオレンジ色再評価用）
     _catalog_err_sig   = Signal(str)  # BGスレッド→UI: カタログfetch失敗の詳細
@@ -13912,6 +14134,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._entries_ready.connect(self._on_entries_ready)
         self._history_ready.connect(self._on_history_ready)
         self._hover_img_ready.connect(self._show_hover_img)
+        self._hover_anim_ready.connect(self._show_hover_anim)
 
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         # チェック時スタイル
@@ -14216,6 +14439,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         if not (zoom_on and thumb_url):
             # 画像を出さないホバー → 前のセルの画像が残らないよう消す
             self._hover_img_popup.hide()
+            self._cat_hover_anim().stop()
             self._hover_img_lbl.clear()
         else:
             import threading as _th, urllib.request as _ur
@@ -14225,7 +14449,15 @@ class CatalogView(_MouseGestureMixin, QWidget):
                 _thumb_url = _aimg.real_image_url(thumb_url)
             else:
                 _thumb_url = thumb_url.replace("/cat/", "/thumb/")
-            def _load_img(_s=_seq):
+            # スレ画が動く GIF などのスレ（e.anim_url）は、サムネを出した後に元の画像を読み、
+            # 2コマ以上あれば動く絵に差し替える（サムネは止まった絵なので）
+            _anim_src = ""
+            for _ce in (getattr(self, "_all_entries", None) or []):
+                if getattr(_ce, "thread_url", "") == url:
+                    _anim_src = getattr(_ce, "anim_url", "") or ""
+                    break
+            _fetcher = self._fetcher
+            def _load_img(_s=_seq, _au=_anim_src):
                 try:
                     with _ur.urlopen(_thumb_url, timeout=3) as resp:
                         data = resp.read()
@@ -14234,6 +14466,17 @@ class CatalogView(_MouseGestureMixin, QWidget):
                     self._hover_img_ready.emit(data, cursor_pos, _s)
                 except Exception:
                     pass
+                if not _au or _fetcher is None or _s != getattr(self, "_hover_seq", 0):
+                    return
+                try:
+                    data = _fetcher.fetch_image_bytes(_au)
+                    if not data or _s != getattr(self, "_hover_seq", 0):
+                        return
+                    _an = _anim_hover_info(data)
+                    if _an is not None:
+                        self._hover_anim_ready.emit(_an, cursor_pos, _s)
+                except Exception as e:
+                    print(f"[拡大] 動く画像を読めない: {e}  url={_au}")
             self._hover_url = url          # 画像を出した時の見張りに使う
             _th.Thread(target=_load_img, daemon=True).start()
 
@@ -14254,7 +14497,32 @@ class CatalogView(_MouseGestureMixin, QWidget):
             return  # マウスが既に離れていたら表示しない
         if not self.isVisible():
             return  # 画像を取っている間にスレや別の板へ切り替わった
+        self._cat_hover_anim().stop()
         self._hover_img_lbl.setPixmap(pix)
+        self._place_hover_img_popup(cursor_pos)
+
+    def _cat_hover_anim(self) -> "_HoverAnim":
+        a = getattr(self, "_hover_anim", None)
+        if a is None:
+            a = _HoverAnim(self)
+            self._hover_anim = a
+        return a
+
+    def _show_hover_anim(self, info, cursor_pos, seq: int = -1):
+        """スレ画が動く画像のスレ: 元の画像が届いた → 拡大の窓の絵を動く絵に差し替える"""
+        if seq >= 0 and seq != getattr(self, "_hover_seq", 0):
+            return
+        if not self._hovering or not self.isVisible():
+            return
+        if not getattr(self._settings, "catalog_hover_zoom", False):
+            return
+        data, kind = info
+        if not self._cat_hover_anim().start(self._hover_img_lbl, data, kind, 250, 250, upscale=True):
+            return
+        self._place_hover_img_popup(cursor_pos)
+
+    def _place_hover_img_popup(self, cursor_pos):
+        """画像（とその下の本文）の窓を、カーソルの右下の 2BP の窓の中に出す"""
         # テキストは _on_cat_hover_enter で既にセット済み（_hover_txt_lbl）
         self._hover_img_popup.adjustSize()
         self._ensure_hover_parent()
@@ -14290,6 +14558,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._hover_seq = getattr(self, "_hover_seq", 0) + 1
         self._hover_popup.hide()
         self._hover_img_popup.hide()
+        self._cat_hover_anim().stop()
         self._hover_img_lbl.clear()
         self._hover_txt_lbl.clear()
 

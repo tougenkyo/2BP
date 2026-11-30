@@ -6241,6 +6241,10 @@ class AppSettingsDialog(QDialog):
         cat_hover_lay = QVBoxLayout(g_cat_hover)
         self._cat_hover_zoom    = QCheckBox("オンマウスでサムネイル画像を拡大表示する")
         self._cat_hover_comment = QCheckBox("オンマウスでスレ本文を表示する")
+        self._cat_hover_zoom.setToolTip(
+            "スレ画のサムネイルを大きくして表示します。\n"
+            "スレ画が動く GIF のスレは、元の画像を読んで動かします（ふたばは mode=json で GIF と分かったスレ、\n"
+            "あいもげは動く画像のスレ）。")
         self._cat_hover_comment.setToolTip(
             "スレ本文（OP）を表示します。板設定の「文字数」に関係なく本文全体を表示します。\n"
             "非常に長いスレは末尾を省略します。")
@@ -6481,8 +6485,9 @@ class AppSettingsDialog(QDialog):
             "スレの画像にカーソルを合わせると、元の画像を 2BP の窓に収まる大きさで表示します。\n"
             "返信・画像・引用モードとレスのポップアップの画像で使えます。\n"
             "本文中のうｐろだの直リン画像（あぷ・あぷ小など）も拡大します。\n"
+            "動く GIF・APNG・動く WebP は動かして表示します。\n"
             "動画、ぼかし中の画像、NGで透明にした画像は拡大しません。\n"
-            "画像モードで「サムネイルをホバーでレスの内容を表示する」がONの時は、\n"
+            "画像モードで「サムネイルをオンマウスでレスの内容を表示する」がONの時は、\n"
             "画像モードのセルではレスの内容の方を出します。\n"
             "画像は先読みしたものを使い、無ければその時に読み込みます。")
         tf.addRow(self._th_hover_zoom)
@@ -6515,10 +6520,10 @@ class AppSettingsDialog(QDialog):
         self._image_mode_cols = _spin(1, 30, " 列",
             tip="画像モードで画像を何列で折り返すか", width=80)
         imf.addRow("折り返し列数:", self._image_mode_cols)
-        self._image_mode_hover_popup = QCheckBox("画像モードのサムネイルをホバーでレスの内容を表示する")
+        self._image_mode_hover_popup = QCheckBox("画像モードのサムネイルをオンマウスでレスの内容を表示する")
         self._image_mode_hover_popup.setToolTip(
-            "ONにするとサムネ画像のホバーでもレス内容をポップアップ表示します。\n"
-            "OFFでも左上の連番（OP/番号）のホバーでは常に表示されます")
+            "ONにするとサムネ画像のオンマウスでもレス内容をポップアップ表示します。\n"
+            "OFFでも左上の連番（OP/番号）のオンマウスでは常に表示されます")
         imf.addRow(self._image_mode_hover_popup)
         self._image_mode_include_ul = QCheckBox("うｐろだに貼られた画像も並べる")
         self._image_mode_include_ul.setToolTip(
@@ -8750,7 +8755,7 @@ class BoardSettingsDialog(QDialog):
             "引用モードにはうｐろだの画像を表示する場所がないため設定できません。\n"
             "（ツリー行には出ず、▼のポップアップにも描画されません）")
         _gr.setColumnStretch(4, 1)
-        _note = QLabel("※ ホバーで出るレスのポップアップは、表示中のモードに関わらず"
+        _note = QLabel("※ オンマウスで出るレスのポップアップは、表示中のモードに関わらず"
                        "上の「レス画像」の設定でぼかします。")
         _note.setWordWrap(True)
         _note.setStyleSheet("color: gray; font-size: 8pt;")
