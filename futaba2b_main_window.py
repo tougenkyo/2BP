@@ -6183,6 +6183,8 @@ class MainWindow(QMainWindow):
         _before = {k: bool(getattr(s, k, k == "aimg_show_tags")) for k in _keys}
         _ai_before = bool(getattr(s, "ai_summary_enabled", False))
         _ulv_before = bool(getattr(s, "ul_video_thumb", False))
+        _tanim_before = (bool(getattr(s, "thread_gif_anim", False)),
+                         bool(getattr(s, "aimg_thread_gif_anim", True)))
         # カタログの見え方の設定（変えたら開いているカタログを描き直す。既定が入の物は True で読む）
         _gif_keys = ("catalog_gif_anim", "aimg_catalog_gif_anim", "aimg_catalog_tags",
                      "aimg_catalog_board_icon")
@@ -6227,6 +6229,15 @@ class MainWindow(QMainWindow):
                 try:
                     if hasattr(v, "rescan_ul_video_thumbs"):
                         v.rescan_ul_video_thumbs()
+                except RuntimeError:
+                    pass
+        if (bool(getattr(s, "thread_gif_anim", False)),
+                bool(getattr(s, "aimg_thread_gif_anim", True))) != _tanim_before:
+            # スレの動く画像を動かす設定を変えた → 開いているスレへすぐ反映する（入なら動かし、切ならサムネに戻す）
+            for v in self._all_thread_views():
+                try:
+                    if hasattr(v, "apply_anim_thumbs"):
+                        v.apply_anim_thumbs()
                 except RuntimeError:
                     pass
 

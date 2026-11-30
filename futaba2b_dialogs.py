@@ -6500,6 +6500,15 @@ class AppSettingsDialog(QDialog):
         _thz_lay.addWidget(QLabel("（0=即時）"))
         _thz_lay.addStretch()
         tf.addRow(_thz_lay)
+        # スレの動く GIF・APNG（カタログの「動く GIF を動かす」のスレ版。あいもげは［あいもげ］タブ）
+        self._th_gif_anim = QCheckBox("スレの動く GIF・APNG を動かす（ふたば）")
+        self._th_gif_anim.setToolTip(
+            "画像が GIF・APNG のレスは、サムネの代わりに元の画像を同じ大きさで出して動かします。\n"
+            "返信・画像・引用モードとレスのポップアップで使えます（見えているレスの分だけ読みます）。\n"
+            "PNG は動くかどうかを確かめるため、元の画像の先頭だけ先に読みます。\n"
+            "サムネより大きい元の画像を読むので、そのぶん通信が増えます。\n"
+            "あいもげのスレは［あいもげ］タブで切り替えます。")
+        tf.addRow(self._th_gif_anim)
 
         # スレオープン時の表示モード
         _open_mode_items = ["返信", "画像", "引用"]
@@ -7459,6 +7468,15 @@ class AppSettingsDialog(QDialog):
         _n.setWordWrap(True); _n.setStyleSheet("color: gray; font-size: 8pt;")
         al.addWidget(_n)
 
+        g_th = QGroupBox("スレ"); f.addWidget(g_th)
+        thl = QVBoxLayout(g_th)
+        self._aimg_th_gif_anim = QCheckBox("スレの動く画像（GIF・APNG・動く WebP）を動かす")
+        self._aimg_th_gif_anim.setToolTip(
+            "画像が動く画像のレスは、サムネの代わりに元の画像を同じ大きさで出して動かします\n"
+            "（返信・画像・引用モードとレスのポップアップ。見えているレスの分だけ読みます）。\n"
+            "サムネより大きい元の画像を読むので、そのぶん通信が増えます。")
+        thl.addWidget(self._aimg_th_gif_anim)
+
         g_cat = QGroupBox("カタログ"); f.addWidget(g_cat)
         cl = QVBoxLayout(g_cat)
         self._aimg_cat_gif_anim = QCheckBox("カタログの動く GIF を動かす（あいもげのサイトと同じ）")
@@ -7656,6 +7674,7 @@ class AppSettingsDialog(QDialog):
         self._aimg_thread_banner_hidden.setChecked(bool(getattr(_s0, "aimg_thread_banner_hidden", False)))
         self._aimg_banner_bottom.setChecked(bool(getattr(_s0, "aimg_banner_bottom", False)))
         self._aimg_cat_gif_anim.setChecked(bool(getattr(_s0, "aimg_catalog_gif_anim", True)))
+        self._aimg_th_gif_anim.setChecked(bool(getattr(_s0, "aimg_thread_gif_anim", True)))
         self._aimg_cat_tags.setChecked(bool(getattr(_s0, "aimg_catalog_tags", True)))
         self._aimg_cat_board_icon.setChecked(bool(getattr(_s0, "aimg_catalog_board_icon", True)))
         self._aimg_refresh_auth()
@@ -7753,6 +7772,7 @@ class AppSettingsDialog(QDialog):
         self._cat_hover_comment.setChecked(getattr(s, "catalog_hover_comment", False))
         self._cat_mail_badge.setChecked(getattr(s, "catalog_show_mail_badge", True))
         self._cat_gif_anim.setChecked(bool(getattr(s, "catalog_gif_anim", False)))
+        self._th_gif_anim.setChecked(bool(getattr(s, "thread_gif_anim", False)))
         self._cat_quarantine.setChecked(getattr(s, "catalog_quarantine_bottom", False))
         self._cat_common_id_bottom.setChecked(getattr(s, "catalog_common_id_bottom", False))
         self._cat_rev_top.setChecked(getattr(s, "catalog_reverse_ng_top", True))
@@ -7890,6 +7910,7 @@ class AppSettingsDialog(QDialog):
         s.aimg_thread_banner_hidden = self._aimg_thread_banner_hidden.isChecked()
         s.aimg_banner_bottom      = self._aimg_banner_bottom.isChecked()
         s.aimg_catalog_gif_anim   = self._aimg_cat_gif_anim.isChecked()
+        s.aimg_thread_gif_anim    = self._aimg_th_gif_anim.isChecked()
         s.aimg_catalog_tags       = self._aimg_cat_tags.isChecked()
         s.aimg_catalog_board_icon = self._aimg_cat_board_icon.isChecked()
 
@@ -7976,6 +7997,7 @@ class AppSettingsDialog(QDialog):
         s.catalog_hover_comment   = self._cat_hover_comment.isChecked()
         s.catalog_show_mail_badge  = self._cat_mail_badge.isChecked()
         s.catalog_gif_anim         = self._cat_gif_anim.isChecked()
+        s.thread_gif_anim          = self._th_gif_anim.isChecked()
         s.catalog_quarantine_bottom = self._cat_quarantine.isChecked()
         s.catalog_common_id_bottom = self._cat_common_id_bottom.isChecked()
         s.catalog_reverse_ng_top = self._cat_rev_top.isChecked()

@@ -464,6 +464,7 @@ def _extra_lines(post: dict) -> list:
     atts = [a for a in (post.get("attachments") or []) if a]
     for i, a in enumerate(atts[1:], start=2):
         if a.get("originalUrl"):
+            _note_animated(a)
             out.append(f"[添付{i}] {a['originalUrl']}")
     out += news_lines(post.get("news"))
     poll = post.get("poll")
@@ -548,6 +549,22 @@ def _fit(w, h, box: int) -> tuple:
     return max(1, round(w * s)), max(1, round(h * s))
 
 
+# 動く添付（kind=animated・GIF）の本当の置き場の URL。スレを描く時に覚えておき、
+# 「スレの動く画像を動かす」設定で、その画像を元の画像に差し替えるのに使う
+ANIMATED_REAL: set = set()
+
+
+def _note_animated(a: Optional[dict]) -> None:
+    if a and a.get("originalUrl") and (
+            str(a.get("kind") or "") == "animated" or str(a.get("mime") or "").lower() == "image/gif"):
+        ANIMATED_REAL.add(a["originalUrl"])
+
+
+def is_animated_attachment(url: str) -> bool:
+    """スレを描いた時に、動く添付だと分かっている画像か（2BP の中の形でも本当の URL でも）"""
+    return bool(url) and (url in ANIMATED_REAL or real_image_url(url) in ANIMATED_REAL)
+
+
 def _first_attachment(post: dict) -> Optional[dict]:
     atts = [a for a in (post.get("attachments") or []) if a]
     if atts:
@@ -560,6 +577,7 @@ def _media_html(post: dict, slug: str, box: int) -> str:
     a = _first_attachment(post)
     if not a or not a.get("originalUrl"):
         return ""
+    _note_animated(a)
     src = to_virtual_image(a["originalUrl"], slug, "src")
     th  = to_virtual_image(a.get("thumbnailUrl") or a["originalUrl"], slug, "thumb")
     name = src.rsplit("/", 1)[-1].split("?", 1)[0]

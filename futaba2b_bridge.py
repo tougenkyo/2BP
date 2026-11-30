@@ -35,6 +35,7 @@ class ThreadBridge(QObject):
     gallery_img_requested = Signal(int)          # 画像ギャラリー → 画像タブ
     play_video_requested  = Signal(str)          # ネイティブ動画再生
     ul_video_thumb_requested = Signal(str)       # あぷの動画（mp4）のサムネを作ってほしい（見えた時）
+    anim_check_requested  = Signal(str)          # この PNG・WebP は動く画像か調べてほしい（見えた時）
     ai_summary_requested  = Signal(str)          # AI要約の欄のリンク（update/hide/retry/close）
     quote_text_requested  = Signal(str)          # テキスト選択引用
     ng_text_requested     = Signal(str)          # テキスト選択NG
@@ -183,6 +184,12 @@ class ThreadBridge(QObject):
     def ulVideoThumb(self, url: str):
         """JS: あぷの動画の「▶」の絵が見えた → サムネを作ってほしい"""
         self.ul_video_thumb_requested.emit(url)
+
+    @Slot(str)
+    def animCheck(self, url: str):
+        """JS: スレの PNG・WebP のサムネが見えた → 元の画像が動く画像か調べてほしい"""
+        if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
+            self.anim_check_requested.emit(url)
 
     @Slot(str)
     def aiSummary(self, act: str):

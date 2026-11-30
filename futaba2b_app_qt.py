@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.612"
+APP_VER = "0.9.613"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2352,6 +2352,233 @@ def _ul_video_thumbs() -> "_UlVideoThumbs":
     if _UL_VTHUMBS is None:
         _UL_VTHUMBS = _UlVideoThumbs()
     return _UL_VTHUMBS
+
+
+# スレの動く画像（ページ側）。設定（ふたば thread_gif_anim・あいもげ aimg_thread_gif_anim）が
+# 入の時、画面に入りそうになったサムネ（img[data-full]）を元の画像に差し替えて動かす。
+#   ・GIF はそのまま差し替える（1コマの GIF でも見た目は同じ）
+#   ・PNG・WebP は動くかどうかが名前で分からないので、2BP に調べてもらい（bridge.animCheck）、
+#     動く物だけ差し替える（window._anResult(url, ok)）
+#   ・元の画像が読めなければサムネに戻す。設定を切ったら（ON=false で入れ直す）全部サムネに戻す
+# 大きさは img の width/height（サムネの大きさ）のまま。オンマウス拡大などは data-full を見るので変わらない。
+# 返信・画像・引用モードとレスのポップアップで共通。_inject_popup_js から毎回入れ直す。
+_ANIM_THUMB_JS = r"""(function(ON){
+    var W = window;
+    if (W._anObs) { try { W._anObs.disconnect(); } catch (e) {} W._anObs = null; }
+    if (W._anMo) { try { W._anMo.disconnect(); } catch (e) {} W._anMo = null; }
+    function back(im) {
+        /* サムネに戻す。元から付いていた onerror（thumbFB など）も付け直す */
+        var oe = im.getAttribute('onerror');
+        im.onerror = null;
+        if (oe) im.setAttribute('onerror', oe);
+        var t = im.getAttribute('data-anim-thumb');
+        if (t) im.src = t;
+    }
+    function swap(im) {
+        if (im.getAttribute('data-anim')) return;
+        var u = im.getAttribute('data-full') || '';
+        if (!u) return;
+        im.setAttribute('data-anim', '1');
+        im.setAttribute('data-anim-thumb', im.getAttribute('src') || '');
+        im.removeAttribute('loading');
+        im.onerror = function() {   /* 元の画像が読めない → サムネに戻して、もう試さない */
+            back(this);
+            this.setAttribute('data-anim', 'x');
+        };
+        im.src = u;
+    }
+    W._anApply = function(u) {
+        if (!W._anOn) return;
+        document.querySelectorAll('img[data-full]').forEach(function(im) {
+            if (im.getAttribute('data-full') === u) swap(im);
+        });
+    };
+    W._anOn = !!ON;
+    if (!ON) {
+        document.querySelectorAll('img[data-anim]').forEach(function(im) {
+            var was = im.getAttribute('data-anim');
+            im.removeAttribute('data-anim');
+            if (was === '1') back(im);
+        });
+        return;
+    }
+    if (!('IntersectionObserver' in W)) return;
+    var st = W._anState || (W._anState = {});   /* url → 1:動く 2:調べ中 3:動かない */
+    function kind(im) {
+        if (im.getAttribute('data-anim')) return '';
+        var c = im.classList;
+        if (c.contains('gv-ph') || c.contains('ulv-thumb') || c.contains('ul-thumb')) return '';
+        if (im.closest && im.closest('.video-thumb')) return '';
+        var u = im.getAttribute('data-full') || '';
+        if (!/^https?:/i.test(u)) return '';
+        if ((im.getAttribute('src') || '') === u) return '';   /* もう元の画像を出している */
+        var m = /\.(gif|png|apng|webp)(\?|#|$)/i.exec(u);
+        return m ? m[1].toLowerCase() : '';
+    }
+    var obs = new IntersectionObserver(function(ents) {
+        ents.forEach(function(en) {
+            if (!en.isIntersecting) return;
+            var im = en.target; obs.unobserve(im);
+            var k = kind(im);
+            if (!k) return;
+            var u = im.getAttribute('data-full');
+            if (k === 'gif' || st[u] === 1) { swap(im); return; }
+            if (st[u]) return;
+            st[u] = 2;
+            if (typeof bridge !== 'undefined' && bridge && bridge.animCheck) bridge.animCheck(u);
+        });
+    }, {rootMargin: '300px 0px'});
+    W._anObs = obs;
+    W._anResult = function(u, ok) {
+        st[u] = ok ? 1 : 3;
+        if (ok) W._anApply(u);
+    };
+    function scan(root) {
+        if (!root || !root.querySelectorAll) return;
+        if (root.matches && root.matches('img[data-full]')) obs.observe(root);
+        root.querySelectorAll('img[data-full]').forEach(function(im) { obs.observe(im); });
+    }
+    scan(document);
+    if ('MutationObserver' in W && document.body) {
+        W._anMo = new MutationObserver(function(muts) {
+            muts.forEach(function(m) { m.addedNodes.forEach(function(n) { if (n.nodeType === 1) scan(n); }); });
+        });
+        W._anMo.observe(document.body, {childList: true, subtree: true});
+    }
+})(%s);"""
+
+
+def _anim_head_is_animated(head: bytes) -> bool:
+    """画像の先頭（64KB ほど）だけで、動く PNG（APNG）・動く WebP か見る"""
+    k = _anim_kind(head)
+    if k == "apng":
+        a = head.find(b"acTL", 8, 1 << 16)
+        try:
+            return int.from_bytes(head[a + 4:a + 8], "big") > 1   # acTL の num_frames
+        except Exception:
+            return False
+    if k == "webp":
+        return True
+    if k == "gif":
+        return True
+    return False
+
+
+class _AnimProbe(QObject):
+    """スレの PNG・WebP が動く画像かを調べる係（1つだけ）。
+
+    ページ（_ANIM_THUMB_JS）が、画面に入りそうな PNG・WebP のサムネについて頼んでくる。
+      ・あいもげは、スレを描いた時に動く添付だと分かっている（_aimg.is_animated_attachment）
+      ・手元の控え（メモリ・ディスク）に元の画像があれば、それの先頭を見る
+      ・無ければ先頭の 64KB だけ取りに行く（Range。効かないサーバーでも 64KB で切る）
+    1本ずつ順に調べ、結果はその起動の間覚えておく。結果は頼んできたスレのページへ返す。"""
+    HEAD_BYTES = 65536
+    _done = Signal(str, bool)       # BG→UI
+
+    def __init__(self):
+        super().__init__()
+        from collections import deque
+        self._queue = deque()
+        self._queued = set()
+        self._result = {}           # url → bool
+        self._views = {}            # url → [弱い参照]
+        self._busy = False
+        self._cur = ""
+        self._fetcher = None
+        self._done.connect(self._on_done)
+
+    def request(self, url: str, view, fetcher) -> None:
+        import weakref
+        if not url:
+            return
+        if url in self._result:
+            self._reply(view, url, self._result[url])
+            return
+        refs = self._views.setdefault(url, [])
+        if not any(r() is view for r in refs):
+            refs.append(weakref.ref(view))
+        self._fetcher = fetcher
+        if _aimg.is_aimg_image(url) and _aimg.is_animated_attachment(url):
+            self._on_done(url, True)
+            return
+        if url in self._queued or url == self._cur:
+            return
+        self._queue.appendleft(url)          # 今見えた物を先に
+        self._queued.add(url)
+        self._kick()
+
+    def _kick(self) -> None:
+        if self._busy or not self._queue:
+            return
+        url = self._queue.popleft()
+        self._queued.discard(url)
+        self._busy = True
+        self._cur = url
+        threading.Thread(target=self._probe, args=(url, self._fetcher), daemon=True,
+                         name="2BP-animprobe").start()
+
+    def _probe(self, url: str, fetcher) -> None:
+        ok = False
+        try:
+            head = None
+            data = fetcher._img_cache.get(url) if fetcher is not None else None
+            if data:
+                head = data[:self.HEAD_BYTES]
+            if head is None and fetcher is not None:
+                p = fetcher._img_disk_path(url)
+                if p.exists():
+                    with open(p, "rb") as fh:
+                        head = fh.read(self.HEAD_BYTES)
+            if head is None and fetcher is not None:
+                net_url, hdr = fetcher._image_request(url)
+                h = dict(hdr)
+                h["Range"] = f"bytes=0-{self.HEAD_BYTES - 1}"
+                r = fetcher.session.get(net_url, headers=h, timeout=(10, 20), stream=True)
+                try:
+                    if r.status_code in (200, 206):
+                        buf = bytearray()
+                        for chunk in r.iter_content(chunk_size=16384):
+                            if chunk:
+                                buf += chunk
+                            if len(buf) >= self.HEAD_BYTES:
+                                break
+                        head = bytes(buf)
+                finally:
+                    r.close()
+            ok = bool(head) and _anim_head_is_animated(head)
+        except Exception as e:
+            print(f"[動く画像] 調べられません: {e}  {url}")
+        self._done.emit(url, ok)
+
+    def _on_done(self, url: str, ok: bool) -> None:
+        self._result[url] = ok
+        for r in self._views.pop(url, []):
+            v = r()
+            if v is not None:
+                self._reply(v, url, ok)
+        if self._busy and url == self._cur:
+            self._busy = False
+            self._cur = ""
+            QTimer.singleShot(100, self._kick)
+
+    @staticmethod
+    def _reply(view, url: str, ok: bool) -> None:
+        import json as _json
+        try:
+            _safe_run_js(view._view, "window._anResult&&window._anResult(%s,%s);"
+                         % (_json.dumps(url), "true" if ok else "false"))
+        except RuntimeError:
+            pass
+
+
+_ANIM_PROBE = None
+
+
+def _anim_probe() -> "_AnimProbe":
+    global _ANIM_PROBE
+    if _ANIM_PROBE is None:
+        _ANIM_PROBE = _AnimProbe()
+    return _ANIM_PROBE
 
 
 def _hover_cursor_pos():
@@ -7829,6 +8056,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._bridge.play_video_requested.connect(self._play_video)
         self._bridge.ul_video_thumb_requested.connect(
             lambda u: _ul_video_thumbs().request(u, self, self._fetcher, self._settings))
+        self._bridge.anim_check_requested.connect(
+            lambda u: _anim_probe().request(u, self, self._fetcher) if self._anim_thumbs_on() else None)
         self._bridge.quote_text_requested.connect(self._quote_text_selection)
         self._bridge.ng_text_requested.connect(self._on_ng_text)
         # 画像のオンマウス拡大
@@ -8437,6 +8666,18 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 "if(document.body)document.body.insertAdjacentHTML('afterbegin',h);})("
                 + _json.dumps(h, ensure_ascii=False) + "," + ("true" if ensure else "false")
                 + ");\n")
+
+    def _anim_thumbs_on(self) -> bool:
+        """このスレで動く画像を動かすか（設定: あいもげは aimg_thread_gif_anim・ふたばは thread_gif_anim）"""
+        s = self._settings
+        b = getattr(self, "_board", None)
+        if b is not None and _aimg.is_aimg_board(b):
+            return bool(getattr(s, "aimg_thread_gif_anim", True))
+        return bool(getattr(s, "thread_gif_anim", False))
+
+    def apply_anim_thumbs(self) -> None:
+        """今のページに、動く画像を動かす仕組みを入れる（設定を切った時はサムネに戻す）"""
+        _safe_run_js(self._view, _ANIM_THUMB_JS % ("true" if self._anim_thumbs_on() else "false"))
 
     def rescan_ul_video_thumbs(self) -> None:
         """あぷの動画のサムネを作る設定を入れた → 今のページの「▶」の絵を頼み直す。
@@ -10833,6 +11074,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         _safe_run_js(self._view, _THREAD_HOVER_ZOOM_JS)
         # あぷの動画（mp4）の「▶」の絵が見えたらサムネを頼む仕組み
         _safe_run_js(self._view, _UL_VTHUMB_JS)
+        # スレの動く GIF・APNG を元の画像で動かす（設定が切なら何もしない）
+        self.apply_anim_thumbs()
         # ヒートマップは position:fixed の独立オーバーレイなので、全描画・モード
         # 切替のたびにbodyが作り直される → ここ（描画完了フック）で再適用する。
         self._apply_heatmap()
