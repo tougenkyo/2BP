@@ -666,6 +666,7 @@ class AppSettings:
         self.post_save_name: bool = False  # おなまえを記憶するか
         self.post_save_mail: bool = False  # E-mailを記憶するか
         self.post_dialog_pin: bool = False # レスウィンドウを投稿後も閉じない
+        self.post_typo_check: bool = False # 投稿する前に AI で誤字チェックする（書き込みの窓のチェック）
         # 返信ウインドウの不透明度（%）。100=透けない。後ろのスレを見ながら書けるように。
         # 下限20（返信ウインドウ側の _OPACITY_MIN と同じ）
         self.post_dialog_opacity: int = 100
@@ -1301,6 +1302,7 @@ class AppSettings:
             self.post_save_name = raw.get("post_save_name", False)
             self.post_save_mail = raw.get("post_save_mail", False)
             self.post_dialog_pin = raw.get("post_dialog_pin", False)
+            self.post_typo_check = bool(raw.get("post_typo_check", False))
             try:
                 self.post_dialog_opacity = min(100, max(20, int(raw.get("post_dialog_opacity", 100))))
             except (TypeError, ValueError):
@@ -1628,6 +1630,7 @@ class AppSettings:
                         "post_save_name": self.post_save_name,
                         "post_save_mail": self.post_save_mail,
                         "post_dialog_pin": self.post_dialog_pin,
+                        "post_typo_check": self.post_typo_check,
                         "post_dialog_opacity": self.post_dialog_opacity,
                         "post_dialog_opaque_active": self.post_dialog_opaque_active,
                         "tegaki_state":    self.tegaki_state,

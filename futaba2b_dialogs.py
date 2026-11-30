@@ -1908,15 +1908,16 @@ class PostDialog(QDialog):
         self._btn_post.setAutoDefault(False)
         self._btn_post.clicked.connect(self._post)
         sub_lay.addWidget(self._btn_post)
-        # AI の誤字チェック（設定［AI］で使う時だけ出す。本文だけを Gemini に送る）
-        self._btn_typo = QPushButton("誤字チェック(AI)")
-        self._btn_typo.setAutoDefault(False)
-        self._btn_typo.setDefault(False)
-        self._btn_typo.setToolTip("コメントの誤字・脱字を Gemini に調べてもらいます"
-                                  "（本文だけを送ります。直すかどうかは結果を見て決められます）")
-        self._btn_typo.clicked.connect(self._typo_check)
-        self._btn_typo.setVisible(bool(getattr(settings, "ai_summary_enabled", False)))
-        sub_lay.addWidget(self._btn_typo)
+        # AI の誤字チェック（設定［AI］で使う時だけ出す。本文だけを Gemini に送る）。
+        # 入れておくと、投稿する時にまず調べ、直す所があれば投稿を止めて結果を見せる
+        self._chk_typo = QCheckBox("誤字チェック(AI)")
+        self._chk_typo.setToolTip("入れておくと、投稿する前にコメントの誤字・脱字を Gemini に調べてもらいます。\n"
+                                  "直す所が無ければそのまま投稿し、あれば投稿を止めて結果を見せます\n"
+                                  "（本文だけを送ります。直すかどうかは結果を見て決められます）。")
+        self._chk_typo.setChecked(bool(getattr(settings, "post_typo_check", False)))
+        self._chk_typo.toggled.connect(self._on_typo_toggled)
+        self._chk_typo.setVisible(bool(getattr(settings, "ai_summary_enabled", False)))
+        sub_lay.addWidget(self._chk_typo)
         sub_lay.addStretch()
         form.addRow("題名", sub_lay)
         self._aimg_adjust_fields(is_new_thread, form)
@@ -3323,25 +3324,54 @@ document.addEventListener('keydown',function(e){{
         event.ignore()
 
     # ── AI の誤字チェック（futaba2b_ai.typo_check。本文だけを送る・直すかは利用者が決める） ──
+    # ［誤字チェック(AI)］を入れておくと、投稿の時（_post）にまずここで調べる。
+    #   直す所が無い → そのまま投稿する
+    #   直す所がある → 投稿を止めて結果を見せる（直して投稿・直さずに投稿・直して書き直す・やめる）
+    #   調べられない → このまま投稿するか聞く
+    # 一度確かめて「投稿する」と決めた文は _typo_ok_text に控え、_post をもう一度呼ぶ。
+    def _on_typo_toggled(self, on: bool):
+        self._settings.post_typo_check = bool(on)
+        try:
+            self._settings.save()
+        except Exception as e:
+            print(f"[AI] 誤字チェックの入切を保存できません: {e}")
+
+    def _typo_wanted(self, text: str) -> bool:
+        """投稿の前に誤字チェックをするか"""
+        chk = getattr(self, "_chk_typo", None)
+        if chk is None or not chk.isChecked():
+            return False
+        if not bool(getattr(self._settings, "ai_summary_enabled", False)):
+            return False
+        if not text.strip():
+            return False                    # 手書き・画像だけの投稿
+        return text != getattr(self, "_typo_ok_text", None)
+
     def _typo_check(self):
+        """投稿の前に調べる（結果は _on_typo_done）。調べ始めたら True"""
         import futaba2b_ai as _ai
         if getattr(self, "_typo_busy", False):
-            return
+            return False
         src = self._comment.toPlainText()
         if not src.strip():
-            QMessageBox.information(self, "誤字チェック", "コメントが空です。")
-            return
+            return False
         key = _ai.load_key()
         if not key:
-            QMessageBox.information(self, "誤字チェック",
-                                    "Gemini の API キーがまだありません。\n"
-                                    "設定 →［AI］タブで、Google AI Studio で作った API キーを入れてください。")
-            return
+            r = QMessageBox.question(
+                self, "誤字チェック",
+                "Gemini の API キーがまだないので、誤字チェックができません。\n"
+                "（設定 →［AI］タブで、Google AI Studio で作った API キーを入れてください）\n\n"
+                "誤字チェックをせずに投稿しますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if r == QMessageBox.StandardButton.Yes:
+                self._typo_post_now(src)
+            return False
         model = (getattr(self._settings, "ai_gemini_model", "") or _ai.DEFAULT_MODEL).strip()
         self._typo_busy = True
         self._typo_src = src
-        self._btn_typo.setEnabled(False)
-        self._btn_typo.setText("調べています…")
+        self._btn_post.setEnabled(False)
+        self._btn_post.setText("誤字チェック中…")
         import weakref as _wr
         ref = _wr.ref(self)
         print(f"[AI] 誤字チェック: {len(src)}字 model={model}")
@@ -3363,38 +3393,66 @@ document.addEventListener('keydown',function(e){{
                 except RuntimeError:
                     pass                    # 窓はもう閉じられた
         threading.Thread(target=_run, daemon=True).start()
+        return True
+
+    def _typo_post_now(self, text: str):
+        """確かめ終わった（または確かめずに送ると決めた）文で投稿する"""
+        self._typo_ok_text = text
+        try:
+            self._btn_post.setEnabled(True)
+        except RuntimeError:
+            return
+        self._post()
+
+    def _typo_apply(self, corrected: str):
+        """直した文を入れる。元に戻せるよう、全体を選んで差し替える（Ctrl+Z で戻る）"""
+        cur = self._comment.textCursor()
+        cur.beginEditBlock()
+        cur.select(cur.SelectionType.Document)
+        cur.insertText(corrected)
+        cur.endEditBlock()
+        self._comment.setTextCursor(cur)
 
     def _on_typo_done(self, res):
         self._typo_busy = False
         try:
-            self._btn_typo.setEnabled(True)
-            self._btn_typo.setText("誤字チェック(AI)")
+            self._btn_post.setText(self._post_label)
+            self._btn_post.setEnabled(True)
         except RuntimeError:
-            return
-        if not res.get("ok"):
-            QMessageBox.warning(self, "誤字チェック", res.get("error") or "調べられませんでした")
-            return
-        if not res.get("changed"):
-            # 確かめるだけの知らせなので、押して閉じる窓ではなく少しの間だけ出す
-            self._typo_flash = _flash_popup(self._btn_typo, "直す所は見つかりませんでした")
             return
         src = getattr(self, "_typo_src", "")
         if self._comment.toPlainText() != src:
             QMessageBox.information(self, "誤字チェック",
-                                    "調べている間にコメントが書き換えられたので、結果は当てはめません。\n"
-                                    "もう一度［誤字チェック(AI)］を押してください。")
+                                    "調べている間にコメントが書き換えられたので、投稿を止めました。\n"
+                                    "もう一度投稿すると、今の文で調べ直します。")
             return
-        if self._typo_result_dialog(src, res):
-            # 元に戻せるよう、全体を選んで差し替える（Ctrl+Z で戻る）
-            cur = self._comment.textCursor()
-            cur.beginEditBlock()
-            cur.select(cur.SelectionType.Document)
-            cur.insertText(res["corrected"])
-            cur.endEditBlock()
-            self._comment.setTextCursor(cur)
+        if not res.get("ok"):
+            r = QMessageBox.question(
+                self, "誤字チェック",
+                "誤字チェックができませんでした。\n"
+                f"{res.get('error') or '調べられませんでした'}\n\n"
+                "誤字チェックをせずに投稿しますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if r == QMessageBox.StandardButton.Yes:
+                self._typo_post_now(src)
+            return
+        if not res.get("changed"):
+            self._typo_post_now(src)        # 直す所が無い → そのまま投稿
+            return
+        act = self._typo_result_dialog(src, res)
+        if act in ("fix_post", "fix_edit"):
+            self._typo_apply(res["corrected"])
+        if act == "fix_post":
+            self._typo_post_now(self._comment.toPlainText())
+        elif act == "post":
+            self._typo_post_now(src)
+        else:
+            self._comment.setFocus()
 
-    def _typo_result_dialog(self, src: str, res: dict) -> bool:
-        """直した所を見せて、当てはめるか聞く（当てはめるなら True）"""
+    def _typo_result_dialog(self, src: str, res: dict) -> str:
+        """直した所を見せて、どうするか聞く。
+        "fix_post"（直して投稿）・"post"（直さずに投稿）・"fix_edit"（直して書き直す）・""（やめる）"""
         import futaba2b_ai as _ai
         from PySide6.QtWidgets import QTextBrowser
         dlg = QDialog(self)
@@ -3402,8 +3460,11 @@ document.addEventListener('keydown',function(e){{
         dlg.resize(560, 460)
         lay = QVBoxLayout(dlg)
         _np = len(res.get("points") or [])
-        lay.addWidget(QLabel((f"直す所が {_np} か所見つかりました。" if _np else "直す所が見つかりました。")
-                             + "（赤の取り消し線が元の字、緑が直した字。↵ は改行、␣ は空白）"))
+        _hd = QLabel((f"直す所が {_np} か所見つかったので、投稿を止めています。" if _np
+                      else "直す所が見つかったので、投稿を止めています。")
+                     + "\n（赤の取り消し線が元の字、緑が直した字。↵ は改行、␣ は空白）")
+        _hd.setWordWrap(True)
+        lay.addWidget(_hd)
         tb = QTextBrowser()
         pts = "".join(f"<li>{_ai._esc(p)}</li>" for p in res["points"])
         tb.setHtml(('<div style="font-size:15px">' + _ai.diff_html(src, res["corrected"]) + '</div>'
@@ -3413,15 +3474,26 @@ document.addEventListener('keydown',function(e){{
         _n.setWordWrap(True)
         _n.setStyleSheet("color: gray; font-size: 8pt;")
         lay.addWidget(_n)
-        bb = QDialogButtonBox()
-        b_ok = bb.addButton("この文にする", QDialogButtonBox.ButtonRole.AcceptRole)
-        bb.addButton("やめる", QDialogButtonBox.ButtonRole.RejectRole)
-        b_ok.setAutoDefault(False)
-        bb.accepted.connect(dlg.accept)
-        bb.rejected.connect(dlg.reject)
-        lay.addWidget(bb)
+        row = QHBoxLayout()
+        choice = {"act": ""}
+        self._typo_btns = {}                # 試験から押せるように
+        for act, label, tip in (
+                ("fix_post", "直して投稿", "緑の直した文にして、そのまま投稿します"),
+                ("post", "直さずに投稿", "元の文のまま投稿します"),
+                ("fix_edit", "直して書き直す", "緑の直した文を入れて、投稿せずに書き込みの窓へ戻ります"),
+                ("", "やめる", "直さず、投稿もせずに書き込みの窓へ戻ります")):
+            b = QPushButton(label)
+            b.setToolTip(tip)
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.clicked.connect(lambda _=False, a=act: (choice.__setitem__("act", a), dlg.done(1)))
+            self._typo_btns[act] = b
+            row.addWidget(b)
+        row.insertStretch(2)
+        lay.addLayout(row)
         self._typo_dlg = dlg               # 試験から触れるように
-        return dlg.exec() == QDialog.DialogCode.Accepted
+        dlg.exec()
+        return choice["act"]
 
     def _post(self):
         # 送信中の再実行を弾く（二重投稿防止）。
@@ -3433,6 +3505,10 @@ document.addEventListener('keydown',function(e){{
         # URLから取得中は送らない（添付が付く前に飛ばさないため）。
         # 投稿ボタンは止めてあるが、Shift+Enter はここへ直接来る
         if getattr(self, "_url_inflight", False):
+            return
+        # ［誤字チェック(AI)］が入っていれば、送る前に調べる（結果を見てから _post をもう一度呼ぶ）
+        if self._typo_wanted(self._comment.toPlainText()):
+            self._typo_check()
             return
         text = self._comment.toPlainText().strip()
         # 記憶チェックの状態を保存（チェックONの時のみ値も保存）
@@ -7532,7 +7608,7 @@ class AppSettingsDialog(QDialog):
         _uses = QLabel(
             "・スレの右クリック: 「このスレをAIで要約する」「未読分をAIで要約する」「AIに質問する」"
             "「No.○ の意味をAIに聞く」\n"
-            "・書き込みの窓: ［誤字チェック(AI)］ボタン")
+            "・書き込みの窓: ［誤字チェック(AI)］（入れておくと投稿の前に調べ、直す所があれば投稿を止めます）")
         _uses.setWordWrap(True)
         f.addWidget(_uses)
         _warn = QLabel(
