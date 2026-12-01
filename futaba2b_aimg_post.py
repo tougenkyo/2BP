@@ -419,6 +419,7 @@ def solve_altcha(ch: dict) -> Optional[str]:
 _req_lock = threading.Lock()
 _req_last: dict = {}          # {"key": …, "id": …, "t": …}
 _REQ_KEEP_SEC = 30 * 60
+ACT_MAX = 256                 # act（ACT欄の文）の長さの上限（あいもげの API の仕様）
 
 
 def _request_id_for(key: str) -> str:
@@ -555,7 +556,6 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         if mimes and _s == "file" and _m not in mimes:
             return False, (f"この形式（{_m}）は、この板に添付できません。\n"
                            f"添付できる形式: {', '.join(x.split('/')[-1] for x in mimes)}"), 0
-    sage = "sage" in (email or "").lower()
     # スレ立ての選択（レスへの画像・次スレの自動作成・スレNG）。返信では使わない
     topts = {}
     if not resto:
@@ -577,8 +577,6 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         _o = (info or {}).get("aimg_reply_opts") or {}
         if _o.get("showThreadOwner"):
             topts["showThreadOwner"] = True
-        if _o.get("age") and not sage:      # sage と一緒なら sage を優先（あいもげも同じ）
-            topts["age"] = True
     if not resto:
         # 保持期間（"時間:分"。空はあいもげの今の上限）・検閲の設定
         _o = (info or {}).get("aimg_thread_opts") or {}
@@ -612,14 +610,18 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         if not ok_:
             return False, why, 0
         topts["poll"] = pl
-    # ACT欄（メール欄）の語。サイトと同じく空白・カンマで区切って見る
-    act = [t.lower() for t in re.split(r"[\s,]+", (email or "").strip()) if t]
-    if "noscore" in act:
-        topts["score"] = False
-    elif "score" in act:
-        topts["score"] = True       # クイズに答えた人の返信に成績の行を付ける
-    show_id = bool(not resto and ("id表示" in (email or "") or "id" in act))
-    key = json.dumps([slug, int(resto or 0), body, sage, dkey, show_id, topts,
+    # ACT欄（メール欄）は、書いた文をそのまま act で送り、あいもげに読み取ってもらう
+    # （2026-12-02 からの仕様。sage・id表示・#chess・score・noscore・age などの語を
+    #   半角スペースかカンマで区切る。前の sage / showId / score / age の真偽値は12月中旬に廃止）。
+    # 返信の選択の「age」は語として足す（sage と一緒なら sage を優先するので足さない）
+    act_txt = " ".join(x for x in re.split(r"\s+", (email or "").strip()) if x)
+    _words = [w.lower() for w in re.split(r"[\s,]+", act_txt) if w]
+    _age = bool(((info or {}).get("aimg_reply_opts") or {}).get("age"))
+    if resto and _age and "sage" not in _words and "age" not in _words:
+        act_txt = (act_txt + " age").strip()
+    if len(act_txt) > ACT_MAX:
+        return False, f"メール欄（ACT欄）が長すぎます（{ACT_MAX}字まで。今は{len(act_txt)}字）", 0
+    key = json.dumps([slug, int(resto or 0), body, act_txt, dkey, topts,
                       [hashlib.sha256(f[0]).hexdigest() for f in files]], ensure_ascii=False)
     rid = _request_id_for(key)
     tid = ""
@@ -646,14 +648,11 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         if ids:
             req["attachmentIds"] = ids
             req["attachmentSources"] = [f[3] for f in files]
-        if sage:
-            req["sage"] = True
-        if show_id:
-            # あいもげも、スレ立ての時にメール欄（ACT欄）へ「id表示」（か「id」）でID表示のスレになる
-            req["showId"] = True
+        if act_txt:
+            req["act"] = act_txt
         req.update(topts)
         path = f"/threads/{tid}/posts" if resto else f"/threads/{slug}"
-        print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  sage={sage}"
+        print(f"[AIMG] 書き込み {path}  本文{len(body)}字  添付{len(ids)}  act={act_txt!r}"
               + (f"  選択={ {k: (len(v) if isinstance(v, list) else v) for k, v in topts.items()} }"
                  if topts else ""))
         r = _post_json(s, path, req, slug=slug, token=tok)
