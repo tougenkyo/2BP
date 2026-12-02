@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.615"
+APP_VER = "0.9.616"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -10514,6 +10514,12 @@ class ThreadView(_MouseGestureMixin, QWidget):
                               'max-width:100%!important;overflow:visible!important;' +
                               'display:block!important;';
             d.innerHTML = el.innerHTML;
+            /* 写しには id を付けない（同じ id が2つになる）ので、元のレスの No を data-rno に控える。
+               無いとポップアップの中の「>文」「>画像名」の引用元探しで自分の No が分からず、
+               スレ全体（自分より後のレスも）から探してしまっていた（画像モードは必ずポップアップの中） */
+            var _m = /^r(\d+)$/.exec(el.id || '');
+            if (_m) d.setAttribute('data-rno', _m[1]);
+            else if (el.getAttribute && el.getAttribute('data-rno')) d.setAttribute('data-rno', el.getAttribute('data-rno'));
             /* data-hooked を除去して hookC/hookQuoteInd が再適用されるようにする */
             d.querySelectorAll('[data-hooked]').forEach(function(n) { n.removeAttribute('data-hooked'); });
             p.appendChild(d);
@@ -10552,8 +10558,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
     /* fromEl が属するレスのNo（引用元は必ずこれより前に投稿されたレス）。
        そ順で並びが変わっても正しく辿れるよう、DOM位置ではなくレス番号で判定する。 */
     function _selfNo(fromEl) {
-        var el = (fromEl && fromEl.closest) ? fromEl.closest('[id^="r"]') : null;
-        var n = el ? parseInt((el.id || '').slice(1)) : NaN;
+        /* ポップアップの中のレスの写しは id が無いので data-rno（mkPop が控える）で見る */
+        var el = (fromEl && fromEl.closest) ? fromEl.closest('[data-rno], [id^="r"]') : null;
+        var n = !el ? NaN : (el.hasAttribute('data-rno') ? parseInt(el.getAttribute('data-rno'))
+                                                         : parseInt((el.id || '').slice(1)));
         return isNaN(n) ? Infinity : n;   /* 特定不能時は全レスを対象 */
     }
     function showText(q, x, y, fromEl) {
