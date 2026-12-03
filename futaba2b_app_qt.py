@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.617"
+APP_VER = "0.9.618"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2374,10 +2374,7 @@ _ANIM_THUMB_JS = r"""(function(ON){
         var t = im.getAttribute('data-anim-thumb');
         if (t) im.src = t;
     }
-    function swap(im) {
-        if (im.getAttribute('data-anim')) return;
-        var u = im.getAttribute('data-full') || '';
-        if (!u) return;
+    function put(im, u) {
         im.setAttribute('data-anim', '1');
         im.setAttribute('data-anim-thumb', im.getAttribute('src') || '');
         im.removeAttribute('loading');
@@ -2386,6 +2383,23 @@ _ANIM_THUMB_JS = r"""(function(ON){
             this.setAttribute('data-anim', 'x');
         };
         im.src = u;
+    }
+    function swap(im) {
+        if (im.getAttribute('data-anim')) return;
+        var u = im.getAttribute('data-full') || '';
+        if (!u) return;
+        /* 元の画像は裏で読み終えてから入れ替える（読み終わるまではサムネのまま）。
+           あいもげの動く GIF は数 MB あり、いきなり差し替えると出るまで何十秒もかかっていた */
+        if (!W._anPre) { put(im, u); return; }
+        im.setAttribute('data-anim', 'w');
+        W._anPre(u, function() {
+            if (im.getAttribute('data-anim') !== 'w' || !W._anOn) {   /* 待つ間に設定を切った */
+                if (im.getAttribute('data-anim') === 'w') im.removeAttribute('data-anim');
+                return;
+            }
+            im.removeAttribute('data-anim');
+            put(im, u);
+        }, function() { im.setAttribute('data-anim', 'x'); });
     }
     W._anApply = function(u) {
         if (!W._anOn) return;
@@ -8699,7 +8713,9 @@ class ThreadView(_MouseGestureMixin, QWidget):
 
     def apply_anim_thumbs(self) -> None:
         """今のページに、動く画像を動かす仕組みを入れる（設定を切った時はサムネに戻す）"""
-        _safe_run_js(self._view, _ANIM_THUMB_JS % ("true" if self._anim_thumbs_on() else "false"))
+        from futaba2b_html import ANIM_PRELOAD_JS   # 元の画像を裏で読み終えてから入れ替える係
+        _safe_run_js(self._view, ANIM_PRELOAD_JS + "\n"
+                     + _ANIM_THUMB_JS % ("true" if self._anim_thumbs_on() else "false"))
 
     def rescan_ul_video_thumbs(self) -> None:
         """あぷの動画のサムネを作る設定を入れた → 今のページの「▶」の絵を頼み直す。

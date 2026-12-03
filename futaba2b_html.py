@@ -3189,6 +3189,114 @@ def is_ng_catalog_entry(e, ng_filter, ng_settings) -> bool:
     return False
 
 
+# 動く画像の元の画像を、裏で（Image で）読み終えてから渡す係。カタログとスレで使う。
+#   window._anPre(url, 読めた時, 読めなかった時)
+# 元の画像は大きい（あいもげは数 MB・置き場から毎秒 300KB ほど）ので、同時に取りに行くのは
+# 2本まで。後から頼まれた物（いま画面に入った物）を先にする。読めた後に <img> の src を
+# 入れ替えるので、読み終わるまではサムネが出ている。同じ URL の頼みは1本にまとめる。
+# 読めた物は、ページの中の控えから来るよう、渡した後もしばらく Image を持っておく。
+ANIM_PRELOAD_JS = r"""(function(W){
+    if (W._anPre) return;
+    var Q = W._anPreQ = {run: 0, max: 2, wait: [], cb: {}, bad: {}, hold: {}};
+    function fin(u, good) {
+        var cs = Q.cb[u] || []; delete Q.cb[u];
+        if (!good) Q.bad[u] = 1;
+        cs.forEach(function(c) { var f = good ? c[0] : c[1]; try { if (f) f(); } catch (e) {} });
+        setTimeout(function() { delete Q.hold[u]; }, 15000);
+        Q.run--; pump();
+    }
+    /* 画面の近くに、まだ読み込み中のサムネがあるか。元の画像を取りに行くと置き場への
+       通り道（同時につなげる数）を長く使うので、サムネを先に出し終える */
+    function thumbsBusy() {
+        var h = W.innerHeight || 800, ims = document.images;
+        for (var i = 0; i < ims.length; i++) {
+            var im = ims[i];
+            if (im.complete || !im.getAttribute('src')) continue;
+            if (im.getAttribute('data-anim') === '1' || im.getAttribute('data-anim-st') === '1') continue;
+            var r = im.getBoundingClientRect();
+            if (r.bottom > -300 && r.top < h + 300) return true;
+        }
+        return false;
+    }
+    function pump() {
+        if (Q.run < Q.max && Q.wait.length && !Q.tm) {
+            if (!Q.since) Q.since = Date.now();
+            if (thumbsBusy() && Date.now() - Q.since < 8000) {   /* 8秒より長くは待たない */
+                Q.tm = setTimeout(function() { Q.tm = 0; pump(); }, 300);
+                return;
+            }
+        }
+        Q.since = 0;
+        while (Q.run < Q.max && Q.wait.length) {
+            var u = Q.wait.pop();
+            if (!Q.cb[u]) continue;
+            Q.run++;
+            var o = new Image();
+            Q.hold[u] = o;
+            o.onload = (function(uu) { return function() { fin(uu, true); }; })(u);
+            o.onerror = (function(uu) { return function() { fin(uu, false); }; })(u);
+            o.src = u;
+        }
+    }
+    W._anPre = function(u, ok, ng) {
+        if (!u) return;
+        if (Q.bad[u]) { if (ng) ng(); return; }
+        if (Q.cb[u]) {
+            Q.cb[u].push([ok, ng]);
+            var i = Q.wait.indexOf(u);
+            if (i >= 0) { Q.wait.splice(i, 1); Q.wait.push(u); }   /* 頼み直された物を先に */
+            return;
+        }
+        Q.cb[u] = [[ok, ng]];
+        Q.wait.push(u);
+        pump();
+    };
+})(window);"""
+
+# カタログの動く GIF（data-anim-src のセル）。画面に入りそうになったら元の画像を裏で読み、
+# 読めたら入れ替える。中身だけ入れ替える描き直しで来たセルも MutationObserver で拾う
+_CAT_ANIM_JS = r"""(function(W){
+    function go(im) {
+        var u = im.getAttribute('data-anim-src');
+        if (!u || im.getAttribute('data-anim-st')) return;
+        im.setAttribute('data-anim-st', 'w');
+        W._anPre(u, function() {
+            if (!im.isConnected) return;
+            var t = im.getAttribute('src') || '';
+            im.setAttribute('data-anim-st', '1');
+            im.onerror = function() {        /* 念のため: 出せなければサムネに戻す */
+                this.onerror = null; this.classList.remove('cat-anim');
+                this.style.maxWidth = this.style.maxHeight = ''; this.src = t;
+            };
+            im.classList.add('cat-anim');
+            im.style.maxWidth = im.style.maxHeight = 'calc(var(--thumb-w,84px) - 4px)';
+            im.src = u;
+        }, function() { im.setAttribute('data-anim-st', 'x'); });
+    }
+    function start() {
+        if (!('IntersectionObserver' in W)) return;
+        var obs = new IntersectionObserver(function(ents) {
+            ents.forEach(function(en) {
+                if (!en.isIntersecting) return;
+                obs.unobserve(en.target); go(en.target);
+            });
+        }, {rootMargin: '200px 0px'});
+        function scan(root) {
+            if (!root || !root.querySelectorAll) return;
+            if (root.matches && root.matches('img[data-anim-src]')) obs.observe(root);
+            root.querySelectorAll('img[data-anim-src]').forEach(function(im) { obs.observe(im); });
+        }
+        scan(document);
+        if ('MutationObserver' in W) {
+            new MutationObserver(function(ms) {
+                ms.forEach(function(m) { m.addedNodes.forEach(function(n) { if (n.nodeType === 1) scan(n); }); });
+            }).observe(document.body, {childList: true, subtree: true});
+        }
+    }
+    if (document.body) start(); else document.addEventListener('DOMContentLoaded', start);
+})(window);"""
+
+
 def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
                      cols: int = 0, read_counts: dict = None,
                      thread_read_counts: dict = None,
@@ -3291,11 +3399,11 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
         url      = _e(e.thread_url or "")
         _au      = _e(getattr(e, "anim_url", "") or "") if anim_gif else ""
         if tu and _au:
-            # 動く GIF: 元の画像（大きい）をサムネと同じ大きさに抑えて出す。読めなければサムネに戻す
-            img_elem = (f'<img class="cat-anim" src="{_au}" loading="lazy" decoding="async" '
-                        f'style="max-width:calc(var(--thumb-w,84px) - 4px);'
-                        f'max-height:calc(var(--thumb-w,84px) - 4px)" '
-                        f'onerror="this.onerror=null;this.classList.remove(\'cat-anim\');this.src=\'{tu}\'">')
+            # 動く GIF: まずサムネを出し、元の画像（大きい）は裏で読み終えてから入れ替える
+            # （_CAT_ANIM_JS・ANIM_PRELOAD_JS）。あいもげの元の画像は数 MB あり、置き場から
+            # 毎秒 300KB ほどでしか来ないので、いきなり元の画像を出すと出そろうまで何十秒も
+            # かかっていた
+            img_elem = f'<img src="{tu}" loading="lazy" data-anim-src="{_au}">'
         else:
             img_elem = f'<img src="{tu}" loading="lazy">' if tu else ""
         res_cnt  = e.res_count
@@ -3627,6 +3735,7 @@ def catalog_to_html(entries: list, char_limit: int = 6, img_size: int = 84,
         f'{_usr_cat}'
         f'{WEBCHANNEL_JS}'
         f'<script>{_make_scroll_bottom_js(scroll_bottom_count, scroll_top_count)}</script>'
+        + (f'<script>{ANIM_PRELOAD_JS}{_CAT_ANIM_JS}</script>' if anim_gif else '') +
         f'</head><body{_body_cls}>'
         f'<div id="grid" style="{grid_style}">{inner}</div>'
         f'{footer_html}'
