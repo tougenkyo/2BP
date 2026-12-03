@@ -1395,7 +1395,7 @@ document.addEventListener('contextmenu', function(e) {
     ctxAddItem(menu, 'このスレ画をNG登録する', function(){
         var img = el.querySelector('.entry-img img');
         if (typeof _b === 'function')
-            _b('catalogNgImage', [url, img ? (img.getAttribute('src') || '') : '']);
+            _b('catalogNgImage', [url, img ? (img.getAttribute('data-cat-thumb') || img.getAttribute('src') || '') : '']);
     });
     ctxAddItem(menu, '外部ブラウザで開く', function(){ openUrl(url); });
     ctxAddItem(menu, 'URLをコピーする',    function(){
@@ -3197,11 +3197,12 @@ def is_ng_catalog_entry(e, ng_filter, ng_settings) -> bool:
 # 読めた物は、ページの中の控えから来るよう、渡した後もしばらく Image を持っておく。
 ANIM_PRELOAD_JS = r"""(function(W){
     if (W._anPre) return;
-    var Q = W._anPreQ = {run: 0, max: 2, wait: [], cb: {}, bad: {}, hold: {}};
-    function fin(u, good) {
+    var Q = W._anPreQ = {run: 0, max: 2, wait: [], cb: {}, bad: {}, hold: {}, ask: {}, got: {}};
+    function fin(u, good, s) {
         var cs = Q.cb[u] || []; delete Q.cb[u];
         if (!good) Q.bad[u] = 1;
-        cs.forEach(function(c) { var f = good ? c[0] : c[1]; try { if (f) f(); } catch (e) {} });
+        else Q.got[u] = s || u;
+        cs.forEach(function(c) { var f = good ? c[0] : c[1]; try { if (f) f(s || u); } catch (e) {} });
         setTimeout(function() { delete Q.hold[u]; }, 15000);
         Q.run--; pump();
     }
@@ -3231,16 +3232,45 @@ ANIM_PRELOAD_JS = r"""(function(W){
             var u = Q.wait.pop();
             if (!Q.cb[u]) continue;
             Q.run++;
-            var o = new Image();
-            Q.hold[u] = o;
-            o.onload = (function(uu) { return function() { fin(uu, true); }; })(u);
-            o.onerror = (function(uu) { return function() { fin(uu, false); }; })(u);
-            o.src = u;
+            ask(u, 0);
         }
     }
+    /* 読み込み。s が読めたら s を渡す。読めなければ next（無ければ失敗） */
+    function img(u, s, next) {
+        var o = new Image();
+        Q.hold[u] = o;
+        o.onload = function() { fin(u, true, s); };
+        o.onerror = function() { if (next) next(); else fin(u, false); };
+        o.src = s;
+    }
+    /* まず 2BP に手元の控え（data/img）から出せるか聞く（W._anFile で返事が来る）。
+       控えに無ければ 2BP が取り込んでから返すので、再起動の後も取り直さずに済み、
+       スレの先読みと同じ画像を2回取りに行くことも無い。
+       2BP とつながる前（ページを開いた直後）は少し待ち、つながらなければ自分で読む */
+    function ask(u, n) {
+        var b = (typeof bridge !== 'undefined') ? bridge : null;
+        if (!/^https?:/i.test(u)) { img(u, u, null); return; }
+        if (b && b.animFile) {
+            Q.ask[u] = setTimeout(function() {    /* 返事が来なければ自分で読む */
+                if (Q.ask[u]) { delete Q.ask[u]; img(u, u, null); }
+            }, 180000);
+            b.animFile(u);
+            return;
+        }
+        if (n < 15) { setTimeout(function() { ask(u, n + 1); }, 200); return; }
+        img(u, u, null);
+    }
+    W._anFile = function(u, f) {
+        if (!Q.ask[u]) return;
+        clearTimeout(Q.ask[u]); delete Q.ask[u];
+        if (f) img(u, f, function() { img(u, u, null); });   /* 控えが読めなければ元の URL */
+        else img(u, u, null);
+    };
+    /* ok には、出す場所（控えの file:// か元の URL）を渡す */
     W._anPre = function(u, ok, ng) {
         if (!u) return;
         if (Q.bad[u]) { if (ng) ng(); return; }
+        if (Q.got[u]) { var g = Q.got[u]; setTimeout(function() { if (ok) ok(g); }, 0); return; }
         if (Q.cb[u]) {
             Q.cb[u].push([ok, ng]);
             var i = Q.wait.indexOf(u);
@@ -3260,17 +3290,18 @@ _CAT_ANIM_JS = r"""(function(W){
         var u = im.getAttribute('data-anim-src');
         if (!u || im.getAttribute('data-anim-st')) return;
         im.setAttribute('data-anim-st', 'w');
-        W._anPre(u, function() {
+        W._anPre(u, function(s) {
             if (!im.isConnected) return;
             var t = im.getAttribute('src') || '';
             im.setAttribute('data-anim-st', '1');
+            im.setAttribute('data-cat-thumb', t);   /* NG画像の登録はサムネで */
             im.onerror = function() {        /* 念のため: 出せなければサムネに戻す */
                 this.onerror = null; this.classList.remove('cat-anim');
                 this.style.maxWidth = this.style.maxHeight = ''; this.src = t;
             };
             im.classList.add('cat-anim');
             im.style.maxWidth = im.style.maxHeight = 'calc(var(--thumb-w,84px) - 4px)';
-            im.src = u;
+            im.src = s || u;
         }, function() { im.setAttribute('data-anim-st', 'x'); });
     }
     function start() {

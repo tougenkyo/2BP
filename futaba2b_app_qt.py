@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.618"
+APP_VER = "0.9.619"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -819,7 +819,7 @@ class _ImageWebView(QWebEngineView):
             # ローカルキャッシュ表示時はページ/メディアが file:// になるため、
             # 各操作は親の img_list から得た元(リモート)URLを優先して使う。
             remote_url = self._current_remote_url()
-            img_url = remote_url or (req.mediaUrl().toString() if req else "")
+            img_url = remote_url or _anim_remote_url(req.mediaUrl().toString() if req else "")
             act_ext = menu.addAction("外部で開く")
             act_ext.triggered.connect(lambda: __import__('webbrowser').open(img_url))
             # 通信が途中で切れて欠けた絵が手元に残った時の逃げ道。
@@ -2392,13 +2392,13 @@ _ANIM_THUMB_JS = r"""(function(ON){
            あいもげの動く GIF は数 MB あり、いきなり差し替えると出るまで何十秒もかかっていた */
         if (!W._anPre) { put(im, u); return; }
         im.setAttribute('data-anim', 'w');
-        W._anPre(u, function() {
+        W._anPre(u, function(s) {   /* s: 手元の控えの file://（無ければ元の URL） */
             if (im.getAttribute('data-anim') !== 'w' || !W._anOn) {   /* 待つ間に設定を切った */
                 if (im.getAttribute('data-anim') === 'w') im.removeAttribute('data-anim');
                 return;
             }
             im.removeAttribute('data-anim');
-            put(im, u);
+            put(im, s || u);
         }, function() { im.setAttribute('data-anim', 'x'); });
     }
     W._anApply = function(u) {
@@ -2593,6 +2593,113 @@ def _anim_probe() -> "_AnimProbe":
     if _ANIM_PROBE is None:
         _ANIM_PROBE = _AnimProbe()
     return _ANIM_PROBE
+
+
+class _AnimFiles(QObject):
+    """動く画像の元の画像を、手元の控え（data/img）から出すための係（1つだけ）。
+
+    ページの _anPre（futaba2b_html.ANIM_PRELOAD_JS）が bridge.animFile で頼んでくる。
+      ・控えにあれば、すぐその file:// を返す（再起動の後でも取りに行かない）
+      ・無ければ fetcher.ensure_image_on_disk で取り込んでから返す。スレの先読みが
+        同じ画像を取り込み中なら、それを待つ（同じ画像を2回取りに行かない）
+      ・取れなければ空を返す（ページは元の URL を自分で読みに行く）
+    同時に取りに行く数はページの側で2本に抑えている。ここは何枚かのページから
+    来ても詰まらないよう、裏のスレッドを3本まで使う。"""
+    _done = Signal(str, str)        # BG→UI (url, file:// か空)
+
+    def __init__(self):
+        super().__init__()
+        from concurrent.futures import ThreadPoolExecutor
+        self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="2BP-animfile")
+        self._views = {}            # url → [弱い参照]
+        self._remote = {}           # 控えの場所（normcase）→ 元の URL（右クリックの「外部で開く」用）
+        self._done.connect(self._on_done)
+
+    def request(self, url: str, view, fetcher) -> None:
+        import weakref
+        if not url or fetcher is None:
+            self._reply(view, url, "")
+            return
+        try:
+            p = fetcher._img_disk_path(url)
+            if p.exists():                       # 控えにある → すぐ返す
+                self._reply(view, url, self._file_url(url, p))
+                return
+        except Exception:
+            pass
+        refs = self._views.get(url)
+        busy = refs is not None
+        refs = self._views.setdefault(url, [])
+        if not any(r() is view for r in refs):
+            refs.append(weakref.ref(view))
+        if busy:
+            return                              # もう取り込み中。終わったら一緒に返す
+        try:
+            self._pool.submit(self._work, url, fetcher)
+        except Exception:
+            self._on_done(url, "")
+
+    def _work(self, url: str, fetcher) -> None:
+        f = ""
+        try:
+            p = fetcher.ensure_image_on_disk(url)
+            if p is not None:
+                f = self._file_url(url, p)
+        except Exception as e:
+            print(f"[動く画像] 控えに置けません: {e}  {url}")
+        self._done.emit(url, f)
+
+    def _file_url(self, url: str, p) -> str:
+        import os as _os
+        ap = str(p.resolve())
+        self._remote[_os.path.normcase(ap)] = url
+        if len(self._remote) > 5000:
+            self._remote.clear()
+            self._remote[_os.path.normcase(ap)] = url
+        # 控えの名前には URL の「%xx」がそのまま入っているので、file:// では符号化しておく
+        return bytes(QUrl.fromLocalFile(ap).toEncoded()).decode("ascii", "replace")
+
+    def remote_of(self, u: str) -> str:
+        """控えの file:// なら元の URL を返す。違えば空"""
+        import os as _os
+        if not u or not str(u).lower().startswith("file:"):
+            return ""
+        try:
+            return self._remote.get(_os.path.normcase(QUrl(u).toLocalFile()), "")
+        except Exception:
+            return ""
+
+    def _on_done(self, url: str, f: str) -> None:
+        for r in self._views.pop(url, []):
+            v = r()
+            if v is not None:
+                self._reply(v, url, f)
+
+    @staticmethod
+    def _reply(view, url: str, f: str) -> None:
+        import json as _json
+        try:
+            _safe_run_js(view._view, "window._anFile&&window._anFile(%s,%s);"
+                         % (_json.dumps(url), _json.dumps(f or "")))
+        except (RuntimeError, AttributeError):
+            pass
+
+
+_ANIM_FILES = None
+
+
+def _anim_files() -> "_AnimFiles":
+    global _ANIM_FILES
+    if _ANIM_FILES is None:
+        _ANIM_FILES = _AnimFiles()
+    return _ANIM_FILES
+
+
+def _anim_remote_url(u: str) -> str:
+    """右クリックの画像の場所が動く画像の控え（file://）なら、元の URL に戻す"""
+    if _ANIM_FILES is None or not u:
+        return u
+    return _ANIM_FILES.remote_of(u) or u
 
 
 def _hover_cursor_pos():
@@ -8094,6 +8201,9 @@ class ThreadView(_MouseGestureMixin, QWidget):
             lambda u: _ul_video_thumbs().request(u, self, self._fetcher, self._settings))
         self._bridge.anim_check_requested.connect(
             lambda u: _anim_probe().request(u, self, self._fetcher) if self._anim_thumbs_on() else None)
+        # 動く画像の元の画像は手元の控え（data/img）から出す（再起動の後も取り直さない）
+        self._bridge.anim_file_requested.connect(
+            lambda u: _anim_files().request(u, self, self._fetcher))
         self._bridge.quote_text_requested.connect(self._quote_text_selection)
         self._bridge.ng_text_requested.connect(self._on_ng_text)
         # 画像のオンマウス拡大
@@ -11151,7 +11261,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         req = self._view.lastContextMenuRequest()
         on_image = (req is not None and
                     req.mediaType() == QWebEngineContextMenuRequest.MediaType.MediaTypeImage)
-        img_url = req.mediaUrl().toString() if (on_image and req) else ""
+        img_url = _anim_remote_url(req.mediaUrl().toString()) if (on_image and req) else ""
         menu = self._build_thread_ctx_menu(res_no, on_image, img_url)
         menu.exec(self._view.mapToGlobal(pos))
 
@@ -14554,6 +14664,9 @@ class CatalogView(_MouseGestureMixin, QWidget):
             lambda: QTimer.singleShot(1000, self.reload))
         self._bridge.cat_hover_enter.connect(self._on_cat_hover_enter)
         self._bridge.cat_hover_leave.connect(self._on_cat_hover_leave)
+        # 動く GIF の元の画像は手元の控え（data/img）から出す（再起動の後も取り直さない）
+        self._bridge.anim_file_requested.connect(
+            lambda u: _anim_files().request(u, self, self._fetcher))
         self._bridge.mouse_gesture.connect(self._on_mouse_gesture)
         # jump_to_res_requested は「そのレスへ移動」用でスレッド表示専用。
         # カタログには移動先のレスが無いので繋がない（繋ぐとハンドラが無く

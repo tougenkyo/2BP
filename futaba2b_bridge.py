@@ -36,6 +36,7 @@ class ThreadBridge(QObject):
     play_video_requested  = Signal(str)          # ネイティブ動画再生
     ul_video_thumb_requested = Signal(str)       # あぷの動画（mp4）のサムネを作ってほしい（見えた時）
     anim_check_requested  = Signal(str)          # この PNG・WebP は動く画像か調べてほしい（見えた時）
+    anim_file_requested   = Signal(str)          # 動かす元の画像を手元の控えに置いてほしい（_anPre）
     ai_summary_requested  = Signal(str)          # AI要約の欄のリンク（update/hide/retry/close）
     quote_text_requested  = Signal(str)          # テキスト選択引用
     ng_text_requested     = Signal(str)          # テキスト選択NG
@@ -192,6 +193,12 @@ class ThreadBridge(QObject):
             self.anim_check_requested.emit(url)
 
     @Slot(str)
+    def animFile(self, url: str):
+        """JS: 動く画像の元の画像を、手元の控え（data/img）から出したい → 無ければ取り込んでほしい"""
+        if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
+            self.anim_file_requested.emit(url)
+
+    @Slot(str)
     def aiSummary(self, act: str):
         """JS: AI要約の欄のリンク（更新・AIに聞く・隠す・もう一度・閉じる）"""
         if act in ("update", "ask", "hide", "retry", "close"):
@@ -290,9 +297,16 @@ class CatalogBridge(QObject):
     cat_hover_leave          = Signal()
     mouse_gesture            = Signal(str)   # マウスジェスチャー（方向列）
     jump_to_res_requested    = Signal(int)   # 画像/引用モード→返信モードで該当レスへ
+    anim_file_requested      = Signal(str)   # 動く GIF の元の画像を手元の控えに置いてほしい（_anPre）
 
     def __init__(self, parent=None):
         super().__init__(parent)
+
+    @Slot(str)
+    def animFile(self, url: str):
+        """JS: 動く画像の元の画像を、手元の控え（data/img）から出したい → 無ければ取り込んでほしい"""
+        if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
+            self.anim_file_requested.emit(url)
 
     @Slot(str)
     def openThread(self, url: str):

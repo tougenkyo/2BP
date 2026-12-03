@@ -612,6 +612,10 @@ class FutabaFetcher:
         self._prefetch_pool = None              # 本画像先読み用の小プール（遅延生成）
         self._prefetch_cancel: dict = {}        # group(スレURL)→Event（タブ閉じ時の一括中断）
         import threading as _threading
+        # いまディスクへ取り込み中の元の画像（url→Event）。先読みと画面の表示が
+        # 同じ画像を同時に取りに行かないよう、後から来た方は終わるのを待つ
+        self._dl_lock = _threading.Lock()
+        self._dl_busy: dict = {}
         self._sd_lock = _threading.Lock()       # そうだね数の控え（.sd.json）の読み書き
         self._sd_saved: dict = {}               # スレURL→最後に控えたそうだね数 {No: 数}
         # CURL と同一のヘッダーセット (Edge 148)
@@ -3394,9 +3398,74 @@ class FutabaFetcher:
             self._prefetch_seen.discard(url)
             return
         try:
+            if self._img_disk_path(url).exists():
+                return
+        except Exception:
+            return
+        r = self._download_to_disk(url, cancel)
+        if r is None:
+            self._prefetch_seen.discard(url)   # 再表示で再投入可能に
+            return
+        if r == "got":
+            # サーバ絞り対策: 連続DLの間隔を空け、表示系（スレHTML取得・サムネ
+            # 読み込み）と同一サーバの接続/帯域を占有し続けないようにする。
+            # ディスクキャッシュ済みで exists スキップした場合は待たない。
+            import time as _time
+            if cancel is None or not cancel.is_set():
+                _time.sleep(0.3)
+
+    def ensure_image_on_disk(self, url: str, cancel=None) -> Optional[Path]:
+        """元の画像をディスクの控え（data/img）に置いて、その場所を返す（裏のスレッドから呼ぶ）。
+
+        もうあればそのまま返す。メモリの控えにだけあれば書き出す。無ければ取りに行く。
+        先読みが同じ画像を取り込み中なら、それが終わるのを待って使う（2回取りに行かない）。
+        取れなければ None。画面の動く GIF（ページの _anPre）が使う。"""
+        try:
             p = self._img_disk_path(url)
             if p.exists():
-                return
+                return p
+            data = self._img_cache.get(url)
+            if data:
+                try:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = p.with_name(p.name + f".{threading.get_ident()}.part")
+                    tmp.write_bytes(data)
+                    tmp.replace(p)
+                    return p
+                except Exception:
+                    pass
+            r = self._download_to_disk(url, cancel)
+            return p if (r is not None and p.exists()) else None
+        except Exception as e:
+            print(f"[動く画像] 取り込めません: {e}  {url}")
+            return None
+
+    def _download_to_disk(self, url: str, cancel=None):
+        """元の画像を data/img へ取り込む。先読みと画面の表示で共通。
+
+        返り値: "got"＝いま取った／"had"＝もうあった（ほかの係が取り終えた）／None＝取れない。
+        同じ URL を別のスレッドが取り込み中なら、終わるのを待ってから見直す
+        （待った相手が途中でやめた時は、自分で取りに行く）。"""
+        p = self._img_disk_path(url)
+        while True:
+            if p.exists():
+                return "had"
+            with self._dl_lock:
+                ev = self._dl_busy.get(url)
+                mine = ev is None
+                if mine:
+                    ev = threading.Event()
+                    self._dl_busy[url] = ev
+            if mine:
+                break
+            # ほかの係が取り込み中。終わるのを待つ（キャンセルされたら抜ける）
+            while not ev.wait(0.5):
+                if cancel is not None and cancel.is_set():
+                    return None
+        tmp = None
+        try:
+            if cancel is not None and cancel.is_set():
+                return None
             net_url, hdr = self._image_request(url)
             # ストリーミング取得し、チャンク間でキャンセルを確認して即中断する
             # （閉じた瞬間に実行中の大きな画像DLも止める）。
@@ -3408,7 +3477,7 @@ class FutabaFetcher:
             with self.session.get(net_url, headers=hdr, stream=True,
                                   timeout=self.timeout) as r:
                 if not r.ok:
-                    return
+                    return None
                 _hdrs = r.headers
                 with open(tmp, "wb") as f:
                     for chunk in r.iter_content(65536):
@@ -3420,23 +3489,24 @@ class FutabaFetcher:
                             got += len(chunk)
             # 途中までしか届かなかったものは残さない。ここで本パスへ置くと、
             # 以後そのファイルがあるだけで正しい絵として使われてしまう。
-            if not cancelled and not self.content_length_ok(_hdrs, got):
+            if not cancelled and (got <= 0 or not self.content_length_ok(_hdrs, got)):
                 cancelled = True
             if cancelled:
                 try: tmp.unlink(missing_ok=True)
                 except OSError: pass
-                self._prefetch_seen.discard(url)   # 再表示で再投入可能に
-                return
+                return None
             tmp.replace(p)   # 完了後にアトミックに本パスへ
-            # サーバ絞り対策: 連続DLの間隔を空け、表示系（スレHTML取得・サムネ
-            # 読み込み）と同一サーバの接続/帯域を占有し続けないようにする。
-            # ディスクキャッシュ済みで exists スキップした場合は待たない。
-            import time as _time
-            if cancel is None or not cancel.is_set():
-                _time.sleep(0.3)
+            return "got"
         except Exception:
-            try: tmp.unlink(missing_ok=True)
-            except (OSError, NameError, UnboundLocalError): pass
+            if tmp is not None:
+                try: tmp.unlink(missing_ok=True)
+                except OSError: pass
+            return None
+        finally:
+            with self._dl_lock:
+                if self._dl_busy.get(url) is ev:
+                    del self._dl_busy[url]
+            ev.set()
 
     @staticmethod
     def _image_request(url: str) -> tuple:
