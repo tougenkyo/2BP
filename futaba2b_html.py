@@ -409,6 +409,11 @@ body.op-no-id .post-id.post-id-warn {
 .res.ng-hidden {
     display: none !important;
 }
+/* ─ NGレス（NGと分かる1行だけ出す設定・ng_thread_mark）─ */
+.res.ng-mark { opacity: 0.6; }
+.res.ng-mark:hover { opacity: 0.9; }
+.res.ng-mark .del-reason { font-size: 9pt; }
+.res.ng-mark .ng-open { font-size: 9pt; margin-left: 6px; color: var(--link-color, #0000EE); }
 /* ─ NGレス（NGワード/NG画像）: 表示された時に左へ緑の帯 ─ */
 .res.ng-band {
     border-left: 4px solid #1f9d1f;
@@ -1333,6 +1338,30 @@ function catalogDel(url)   { _b('catalogDel',  [url]); }
    本画像(/src/)は残っている。手元のキャッシュ → 本画像 の順に試す。
    （キャッシュを先に見るのは、通信せずに済むうえ本画像も消えた後でも
      出せるため）。どれも駄目なら諦めて、繰り返し試さない。 */
+/* NGと分かる1行（.res.ng-mark）の［見る］: しまっておいた中身を出す。
+   ポップアップの写しの中で押した時は、その写しの中だけ開く */
+function ngOpen(a) {
+    var r = a && a.closest ? a.closest('.res, .pop-res, [data-rno]') : null;
+    if (!r) return;
+    var t = r.querySelector('template.ng-orig');
+    if (!t) return;
+    var c = a.closest('.content');
+    var frag = t.content.cloneNode(true);
+    if (c && c.parentNode === r) r.replaceChild(frag, c); else r.appendChild(frag);
+    t.parentNode.removeChild(t);
+    r.classList.remove('ng-mark');
+    r.classList.add('ng-opened');
+}
+/* 引用モードの NG の行（.qt-row.ng-mark）の「見る」 */
+function ngOpenQ(a) {
+    var r = a && a.closest ? a.closest('.qt-row') : null;
+    if (!r) return;
+    var m = r.querySelector('.qt-ngm'), t = r.querySelector('.qt-ngt');
+    if (m) m.parentNode.removeChild(m);
+    if (t) t.hidden = false;
+    r.classList.remove('ng-mark');
+    r.classList.add('ng-opened');
+}
 function thumbFB(im) {
     var s = +(im.dataset.fbstep || 0);
     var f = im.getAttribute('data-full') || '';
@@ -2894,20 +2923,37 @@ def render_res(res, is_op: bool, img_list: list, uploaders: list = None,
         # スレッドでは見えないが、このレスを引用しているレスの引用ポップアップ
         # （クローン元）として中身が必要。本文は出さず「削除理由（NG理由）」のみ
         # を表示する。
+        # NGと分かる1行を出す設定（ng_thread_mark）: 隠す代わりに番号の行と理由を出し、
+        # 中身は <template> にしまっておく（［見る］で出す → ngOpen）。<template> の
+        # 中は画面にも querySelectorAll にも出ないので、画像も読まれず、画像の一覧や
+        # オンマウス拡大などからは今までどおり隠れたままになる
+        _ng_mark = bool((_manual_hidden or _ng_reason)
+                        and getattr(ng_settings, "ng_thread_mark", False))
         _styles = []
         if ng_style: _styles.append(ng_style)
-        if (_manual_hidden or _ng_reason):
+        if (_manual_hidden or _ng_reason) and not _ng_mark:
             _styles.append("display:none")
         style_attr = f' style="{";".join(_styles)}"' if _styles else ""
         if (_manual_hidden or _ng_reason) and "ng-hidden" not in ng_class:
             ng_class += " ng-hidden"
+        if _ng_mark:
+            # ng-hidden は付けない（user.css にも「.res.ng-hidden を隠す」があり、
+            # 利用者の手元の user.css は直せないため、別の名前にする）
+            ng_class = ng_class.replace(" ng-hidden", "") + " ng-mark"
         _ngi_attr = f' data-ng-info="{_e(_ng_info)}"' if _ng_info else ""
         if _ng_reason:
             # 理由のみ表示（本文・画像・フッターは出さない）
+            _open = ''
+            _orig = ''
+            if _ng_mark:
+                _open = (' <a class="ng-open" href="#" title="このレスの中身を出す"'
+                         ' onclick="ngOpen(this);return false;">［見る］</a>')
+                _orig = (f'<template class="ng-orig">{fi_sub}<div class="content">{img_html}'
+                         f'<div class="comment">{com}</div></div>{ft_html}</template>')
             ct_html = (f'<div class="content">'
-                       f'<span class="del-reason">{_e(_ng_reason)}</span></div>')
+                       f'<span class="del-reason">{_e(_ng_reason)}</span>{_open}</div>')
             return (f'<div class="res {bg_class}{has_cls}{ng_class}" id="r{no}"'
-                    f'{img_attr}{style_attr}{_ngi_attr}>{hdr_html}{ct_html}</div>\n')
+                    f'{img_attr}{style_attr}{_ngi_attr}>{hdr_html}{ct_html}{_orig}</div>\n')
         ct_html = f'<div class="content">{img_html}<div class="comment">{com}</div></div>'
         return f'<div class="res {bg_class}{has_cls}{ng_class}" id="r{no}"{img_attr}{style_attr}{_ngi_attr}>{hdr_html}{fi_sub}{ct_html}{ft_html}</div>\n'
 

@@ -5505,6 +5505,15 @@ class NgSettingsDialog(QDialog):
             "画像がNGの場合はレスを透明（表示させない）にする")
         brd_lay.addWidget(self._chk_thr_name)
         brd_lay.addWidget(self._chk_thr_image)
+        # 透明にしたレスがそこにあると気づけるように（押せば中身も見られる）
+        self._chk_thr_mark = QCheckBox(
+            "透明にしたレスの所に「NG」と分かる1行を出す（押すと中身を見られる）")
+        self._chk_thr_mark.setToolTip(
+            "切: これまでどおり何も出しません。\n"
+            "入: 番号の行と「NGワード・名前により非表示」などの理由を出し、\n"
+            "    ［見る］を押すとそのレスの中身を出します（描き直すと畳み直します）。\n"
+            "返信モードと引用モードに効きます。画像モードではこれまでどおり隠します。")
+        brd_lay.addWidget(self._chk_thr_mark)
         brd_lay.addStretch()
 
         # ────────────────────────────────────────
@@ -5731,6 +5740,7 @@ class NgSettingsDialog(QDialog):
         # スレッドタブ
         self._chk_thr_name.setChecked(getattr(s, "ng_thread_hide_name",  True))
         self._chk_thr_image.setChecked(getattr(s, "ng_thread_hide_image", True))
+        self._chk_thr_mark.setChecked(bool(getattr(s, "ng_thread_mark", False)))
         self._chk_thr_close.setChecked(getattr(s, "ng_thread_close_ng",  False))
 
         # カタログタブ
@@ -6244,6 +6254,7 @@ class NgSettingsDialog(QDialog):
         # スレッドタブ
         s.ng_thread_hide_name  = self._chk_thr_name.isChecked()
         s.ng_thread_hide_image = self._chk_thr_image.isChecked()
+        s.ng_thread_mark       = self._chk_thr_mark.isChecked()
         s.ng_thread_close_ng   = self._chk_thr_close.isChecked()
 
         # カタログタブ

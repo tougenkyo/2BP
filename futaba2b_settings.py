@@ -1026,6 +1026,9 @@ class AppSettings:
         # ─────────────────────────────────────────────────────
         self.ng_thread_hide_name:  bool = True   # 名前・トリップ・書き込みがNGならレスを透明
         self.ng_thread_hide_image: bool = True   # 画像がNGならレスを透明
+        # NGで隠したレスを、何も出さずに消すか（False）、NGと分かる1行を出して
+        # 押せば中身を見られるようにするか（True）
+        self.ng_thread_mark: bool = False
         self.ng_thread_close_ng:   bool = False  # NGスレッドを開いたら即閉じる
 
         # ─────────────────────────────────────────────────────
@@ -1254,6 +1257,7 @@ class AppSettings:
             self.ng_board_hide_ng_thread = raw.get("ng_board_hide_ng_thread", True)
             self.ng_thread_hide_name     = raw.get("ng_thread_hide_name",  True)
             self.ng_thread_hide_image    = raw.get("ng_thread_hide_image", True)
+            self.ng_thread_mark          = bool(raw.get("ng_thread_mark", False))
             self.ng_thread_close_ng      = raw.get("ng_thread_close_ng",  False)
             self.ng_catalog_empty        = raw.get("ng_catalog_empty", 2)
             self.ng_catalog_pack         = raw.get("ng_catalog_pack",  True)
@@ -1579,6 +1583,7 @@ class AppSettings:
                         "ng_board_hide_ng_thread": self.ng_board_hide_ng_thread,
                         "ng_thread_hide_name":  self.ng_thread_hide_name,
                         "ng_thread_hide_image": self.ng_thread_hide_image,
+                        "ng_thread_mark":       self.ng_thread_mark,
                         "ng_thread_close_ng":   self.ng_thread_close_ng,
                         "ng_catalog_empty":     self.ng_catalog_empty,
                         "ng_catalog_pack":      self.ng_catalog_pack,

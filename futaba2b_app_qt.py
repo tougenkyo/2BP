@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.619"
+APP_VER = "0.9.620"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2013,6 +2013,10 @@ _QT_MODE_CSS = (".qt-sep{border-top:1px solid #aaa;margin:6px 0;}"
                 ".qt-row.deleted{display:none;}"
                 "body.show-deleted .qt-row.deleted{display:block;}"
                 ".qt-row.ng-hidden{display:none;}"
+                # NGと分かる1行（ng_thread_mark）: 本文の代わりに［NG］見る を出す
+                ".qt-row.ng-mark{opacity:.6;}"
+                ".qt-row.ng-mark .qt-thumb{display:none;}"
+                ".qt-ngm{color:#888;font-size:8pt;}"
                 ".qt-row.ng-band{border-left:4px solid #1f9d1f;padding-left:4px;}"
                 # 新着=赤帯 / 自分のレス=青帯（返信モードと同色。緑帯より後に定義して優先）
                 ".qt-row.new-res{border-left:4px solid #cc1105;padding-left:4px;}"
@@ -2050,7 +2054,7 @@ _THREAD_HOVER_ZOOM_JS = r"""(function(){
         if (!u || /^data:/i.test(u)) return '';
         if (/\.(mp4|webm|mov|avi|mkv)(\?|#|$)/i.test(u)) return '';
         if (t.classList.contains('gv-ph') || (t.closest && t.closest('.video-thumb'))) return '';
-        if (t.closest && t.closest('.ng-image,.ng-hidden')) return '';
+        if (t.closest && t.closest('.ng-image,.ng-hidden,.ng-mark')) return '';
         if (t.closest && t.closest('.gt[data-popup-no]')) return '';
         try {
             var cs = getComputedStyle(t);
@@ -2593,6 +2597,13 @@ def _anim_probe() -> "_AnimProbe":
     if _ANIM_PROBE is None:
         _ANIM_PROBE = _AnimProbe()
     return _ANIM_PROBE
+
+
+def _qt_ng_mark_txt(txt_html: str) -> str:
+    """引用モードの NG の行（ng_thread_mark）: 本文の代わりに「［NG］見る」を出し、
+    本文はしまっておく（見るを押すと ngOpenQ で出す）。txt_html はもう符号化済み"""
+    return ('<span class="qt-ngm">［NG］<a href="#" onclick="ngOpenQ(this);return false;">見る</a></span>'
+            f'<span class="qt-ngt" hidden>{txt_html}</span>')
 
 
 class _AnimFiles(QObject):
@@ -12335,6 +12346,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         rows = []
         seq = [0]
         _hidden, _delnos, _is_ng, _reveal = self._mode_marker_sets()
+        _ngmark = bool(getattr(self._settings, "ng_thread_mark", False))
         _my_nos = self._get_my_nos(self._thread)   # 自分のレス（青帯）用
         _sort_sod = getattr(self._settings, 'sort_by_sodane', False)  # そ順
         from futaba2b_html import ng_info_text as _ngit
@@ -12366,7 +12378,11 @@ class ThreadView(_MouseGestureMixin, QWidget):
             _ngm = _is_ng(res) or (no in _hidden)   # NG対象(NGワード/画像 or 手動NG/del登録)
             if _ngm: _del_c += " ng-band"           # → 緑帯
             if _ngm and not _reveal:                # NG使う時は非表示、解除時は帯付き表示
-                _del_c += " ng-hidden"
+                if _ngmark:                         # NGと分かる1行を出す設定（ng-hidden は付けない）
+                    _del_c += " ng-mark"
+                    txt = _qt_ng_mark_txt(txt)
+                else:
+                    _del_c += " ng-hidden"
             _ngi = ""
             if _ngm:
                 try:
@@ -12467,6 +12483,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         rows = []
         seq = [0]
         _hidden, _delnos, _is_ng, _reveal = self._mode_marker_sets()
+        _ngmark = bool(getattr(self._settings, "ng_thread_mark", False))
         _my_nos = self._get_my_nos(self._thread)   # 自分のレス（青帯）用
         _sort_sod = getattr(self._settings, 'sort_by_sodane', False)  # そ順
         from futaba2b_html import ng_info_text as _ngit
@@ -12497,7 +12514,11 @@ class ThreadView(_MouseGestureMixin, QWidget):
             _ngm = _is_ng(res) or (no in _hidden)
             if _ngm: _del_c += " ng-band"
             if _ngm and not _reveal:
-                _del_c += " ng-hidden"
+                if _ngmark:                         # NGと分かる1行を出す設定（ng-hidden は付けない）
+                    _del_c += " ng-mark"
+                    txt = _qt_ng_mark_txt(txt)
+                else:
+                    _del_c += " ng-hidden"
             _ngi = ""
             if _ngm:
                 try:

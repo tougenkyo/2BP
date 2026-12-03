@@ -4950,7 +4950,7 @@ class MainWindow(QMainWindow):
         soup = _BS(html, "html.parser")
         # ng-hidden クラスを持つ要素内の全URLをブラックリスト化
         ng_urls: set[str] = set()
-        for el in soup.find_all(class_="ng-hidden"):
+        for el in soup.find_all(class_=["ng-hidden", "ng-mark"]):   # ng-mark＝NGと分かる1行で畳んだレス
             for img in el.find_all("img", src=True):
                 ng_urls.add(img["src"])
             for a in el.find_all("a", href=True):
