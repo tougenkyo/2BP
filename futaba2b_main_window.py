@@ -4,7 +4,7 @@ v0.6.011
 """
 from __future__ import annotations
 import sys, os, re, threading, types, webbrowser
-from futaba2b_app_qt import _open_url, aimg_external_url
+from futaba2b_app_qt import _open_url, aimg_external_url, _cat_reply_count
 from pathlib import Path
 
 from PySide6.QtCore    import Qt, QUrl, QTimer, QObject, Signal, Slot, QSize, QRect, QPoint, QEvent
@@ -1859,8 +1859,8 @@ class MainWindow(QMainWindow):
         _cat = int(getattr(view, "_cat_res_count", 0) or 0)
         if _cat <= 0 or getattr(view, "_is_dead", False):
             return False
-        _th = getattr(view, "_thread", None)
-        _loaded = max(0, len(_th.res_list) - 1) if (_th and _th.res_list) else 0
+        # あいもげのカタログは消されたレスも数えるので、通し番号で比べる（_cat_reply_count）
+        _loaded = _cat_reply_count(getattr(view, "_thread", None))
         return _cat > _loaded
 
     def _on_unread_state(self, inner, view, has_unread: bool):

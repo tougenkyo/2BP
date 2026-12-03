@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.616"
+APP_VER = "0.9.617"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -3730,6 +3730,28 @@ def _my_nos_for(settings, thread) -> set:
         return set()
     url = getattr(thread, "url", "") if thread else ""
     return set(getattr(settings, "my_post_nos", {}).get(url, []))
+
+
+def _cat_reply_count(thread) -> int:
+    """読み込んだスレの返信数を、カタログの返信数（OP除く）と同じ数え方で返す。
+
+    ふたばは「読み込んだレス数−1」。あいもげのカタログの replyCount は消されたレスも
+    数えるが、スレの中身（posts）には消されたレスが来ないので、数で比べると
+    1件消されただけで「新着あり」のまま（カタログを更新するたびに青文字＋水色）に
+    なっていた。あいもげはレスの通し番号（seq＝res_idx）が replyCount と同じ数え方
+    なので、一番大きい通し番号を使う（数より小さくはしない）。"""
+    rl = getattr(thread, "res_list", None) if thread else None
+    if not rl:
+        return 0
+    n = max(0, len(rl) - 1)
+    try:
+        if _aimg.is_aimg_board(getattr(thread, "board", None)):
+            m = max(int(getattr(r, "res_idx", 0) or 0) for r in rl)
+            if m > n:
+                return m
+    except Exception:
+        pass
+    return n
 
 
 def _unmark_own_new(settings, thread) -> None:
@@ -8262,7 +8284,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             if r.is_new:
                 r.is_new = False
         n_thread = len(th.res_list)
-        n_cat = max(0, n_thread - 1)   # カタログの+Nは返信数（OP除外）単位
+        n_cat = _cat_reply_count(th)   # カタログの+Nは返信数（OP除外）単位（あいもげは消されたレスも数える）
         if (s.thread_read_counts.get(th.url) == n_thread
                 and s.catalog_read_counts.get(th.url) == n_cat):
             return   # 変化なし（末尾滞在中の多重呼び出し対策）
@@ -9601,7 +9623,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
                 # → カタログに戻ったとき +N が 0 になる（次の更新から再カウント開始）
                 # カタログの res_count はOPを含まない返信数なので、res_list（OP含む）
                 # から1引いて単位を揃える（揃えないと+Nが1レス分遅れて表示される）
-                self._settings.catalog_read_counts[thread.url] = max(0, len(thread.res_list) - 1)
+                # あいもげは消されたレスも数える（_cat_reply_count）
+                self._settings.catalog_read_counts[thread.url] = _cat_reply_count(thread)
                 # 保存は画面の処理の側で、少し待ってまとめて行う（ここは裏のスレッド。
                 # 読み込むたびに設定ファイルを丸ごと書くと、その間画面の処理が待たされる）
                 self._read_counts_changed.emit()
