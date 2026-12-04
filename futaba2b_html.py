@@ -797,6 +797,20 @@ function showOpPopup(x, y, fromEl) { /* injected after load */ }
 # 各レスの見出しに ▼（そのレスを引用しているレスの数）を付ける。
 # WEBCHANNEL_JS の途中につないで使う（スレ本文のページの中身は変わらない）。
 QUOTE_IND_JS = """\
+/* NGと分かる1行（.res.ng-mark）のレスは、中身を <template class="ng-orig"> にしまっている。
+   <template> の中は querySelector に出ないので、引用・被引用の計算ではしまった中身も見る */
+function _resAll(el, sel) {
+    var a = Array.from(el.querySelectorAll(sel));
+    var t = el.querySelector('template.ng-orig');
+    if (t && t.content) a = a.concat(Array.from(t.content.querySelectorAll(sel)));
+    return a;
+}
+function _resOne(el, sel) {
+    var x = el.querySelector(sel);
+    if (x) return x;
+    var t = el.querySelector('template.ng-orig');
+    return (t && t.content) ? t.content.querySelector(sel) : null;
+}
 /* ─ ▼ 被引用インジケータ: 引用されたレスの通し番号左に挿入 ─ */
 /* 引用マップ構築を関数化（画像モードのギャラリーセルからも再利用するため）。
    quotedBy[no] = [引用者No のリスト] を返す。 */
@@ -809,17 +823,17 @@ function _computeQuotedBy() {
         var im = (el.id || '').match(/^r(\\d+)$/);
         var no = im ? parseInt(im[1]) : -1;
         var plain = '';
-        var c0 = el.querySelector('.comment');
+        var c0 = _resOne(el, '.comment');
         if (c0) {
             var cl = c0.cloneNode(true);
             cl.querySelectorAll('span.qt').forEach(function(s) { s.remove(); });
             plain = (cl.textContent || '').toLowerCase();
         }
         var urls = '';
-        el.querySelectorAll('a[href], img[src]').forEach(function(a) {
+        _resAll(el, 'a[href], img[src]').forEach(function(a) {
             urls += (a.getAttribute('href') || a.getAttribute('src') || '').toLowerCase() + ' ';
         });
-        el.querySelectorAll('.ul-fname').forEach(function(s) {
+        _resAll(el, '.ul-fname').forEach(function(s) {
             urls += (s.textContent || '').toLowerCase() + ' ';
         });
         return { no: no, plain: plain, urls: urls };
@@ -846,12 +860,12 @@ function _computeQuotedBy() {
         if (!m) return;
         var myNo = parseInt(m[1]);
         /* スレ画/スレあき → OP を引用扱い（OP自身は除く） */
-        if (_opNo >= 0 && myNo !== _opNo && el.querySelector('.comment span[data-op-ref]')) {
+        if (_opNo >= 0 && myNo !== _opNo && _resOne(el, '.comment span[data-op-ref]')) {
             if (!quotedBy[_opNo]) quotedBy[_opNo] = [];
             if (quotedBy[_opNo].indexOf(myNo) < 0) quotedBy[_opNo].push(myNo);
         }
         /* comment 内の #r{no} リンク */
-        el.querySelectorAll('.comment a[href^="#r"]').forEach(function(a) {
+        _resAll(el, '.comment a[href^="#r"]').forEach(function(a) {
             var m2 = (a.getAttribute('href') || '').match(/#r(\\d+)/);
             if (!m2) return;
             var tgt = parseInt(m2[1]);
@@ -860,7 +874,7 @@ function _computeQuotedBy() {
             if (quotedBy[tgt].indexOf(myNo) < 0) quotedBy[tgt].push(myNo);
         });
         /* span.qt で数字引用 + テキスト引用 */
-        el.querySelectorAll('.comment span.qt').forEach(function(sp) {
+        _resAll(el, '.comment span.qt').forEach(function(sp) {
             if (sp.querySelector('a')) return;
             if (sp.dataset && sp.dataset.idRef) return;
             var t = (sp.textContent || '').trim();
@@ -891,7 +905,7 @@ function _computeQuotedBy() {
         });
         /* 画像ファイル名引用: span.qt[data-img-ref] → 同名画像を持つ前方レスに ▼
            （事前計算 _info[].urls を使用） */
-        el.querySelectorAll('.comment span.qt[data-img-ref]').forEach(function(sp) {
+        _resAll(el, '.comment span.qt[data-img-ref]').forEach(function(sp) {
             var fname = (sp.getAttribute('data-img-ref') || '').toLowerCase();
             if (!fname) return;
             for (var ri = 0; ri < _info.length; ri++) {
@@ -1351,6 +1365,9 @@ function ngOpen(a) {
     t.parentNode.removeChild(t);
     r.classList.remove('ng-mark');
     r.classList.add('ng-opened');
+    /* 出した本文の「>>No.」「>文」にもポップアップを付ける（しまっていた間は付いていない） */
+    if (typeof window._hookPopupC === 'function') window._hookPopupC(r);
+    if (typeof window._hookPopupQuoteInd === 'function') window._hookPopupQuoteInd(r);
 }
 /* 引用モードの NG の行（.qt-row.ng-mark）の「見る」 */
 function ngOpenQ(a) {
@@ -1731,17 +1748,17 @@ function _rebuildQuoteIndicators() {
         var im = (el.id || '').match(/^r(\\d+)$/);
         var no = im ? parseInt(im[1]) : -1;
         var plain = '';
-        var c0 = el.querySelector('.comment');
+        var c0 = _resOne(el, '.comment');
         if (c0) {
             var cl = c0.cloneNode(true);
             cl.querySelectorAll('span.qt').forEach(function(s) { s.remove(); });
             plain = (cl.textContent || '').toLowerCase();
         }
         var urls = '';
-        el.querySelectorAll('a[href], img[src]').forEach(function(a) {
+        _resAll(el, 'a[href], img[src]').forEach(function(a) {
             urls += (a.getAttribute('href') || a.getAttribute('src') || '').toLowerCase() + ' ';
         });
-        el.querySelectorAll('.ul-fname').forEach(function(s) {
+        _resAll(el, '.ul-fname').forEach(function(s) {
             urls += (s.textContent || '').toLowerCase() + ' ';
         });
         return { no: no, plain: plain, urls: urls };
@@ -1769,12 +1786,12 @@ function _rebuildQuoteIndicators() {
         var myNo = parseInt(m[1]);
         var comEl = el.querySelector('.comment');
         // スレ画/スレあき → OP を引用扱い（OP自身は除く）
-        if (_opNo >= 0 && myNo !== _opNo && el.querySelector('.comment span[data-op-ref]')) {
+        if (_opNo >= 0 && myNo !== _opNo && _resOne(el, '.comment span[data-op-ref]')) {
             if (!quotedBy[_opNo]) quotedBy[_opNo] = [];
             if (quotedBy[_opNo].indexOf(myNo) < 0) quotedBy[_opNo].push(myNo);
         }
         // #r{no} リンク（_comment_html変換済み）
-        el.querySelectorAll('.comment a[href^="#r"]').forEach(function(a) {
+        _resAll(el, '.comment a[href^="#r"]').forEach(function(a) {
             var m2 = (a.getAttribute('href') || '').match(/#r(\\d+)/);
             if (!m2) return;
             var tgt = parseInt(m2[1]);
@@ -1783,7 +1800,7 @@ function _rebuildQuoteIndicators() {
             if (quotedBy[tgt].indexOf(myNo) < 0) quotedBy[tgt].push(myNo);
         });
         // span.qt（_comment_html変換済み・aタグなし）
-        el.querySelectorAll('.comment span.qt').forEach(function(sp) {
+        _resAll(el, '.comment span.qt').forEach(function(sp) {
             if (sp.querySelector('a')) return;
             if (sp.dataset && sp.dataset.idRef) return;
             var t = (sp.textContent || '').trim();
@@ -1812,7 +1829,7 @@ function _rebuildQuoteIndicators() {
             }
         });
         // JSON差分: font[color="#789922"] の生HTML（>No.XXX 形式）
-        el.querySelectorAll('.comment font').forEach(function(f) {
+        _resAll(el, '.comment font').forEach(function(f) {
             var c = (f.getAttribute('color') || '').toLowerCase().replace('#','');
             if (c !== '789922') return;
             var t = (f.textContent || '').trim();
@@ -1824,7 +1841,7 @@ function _rebuildQuoteIndicators() {
             }
         });
         // 画像ファイル名引用: span.qt[data-img-ref]（事前計算 _info[].urls を使用）
-        el.querySelectorAll('.comment span.qt[data-img-ref]').forEach(function(sp) {
+        _resAll(el, '.comment span.qt[data-img-ref]').forEach(function(sp) {
             var fname = (sp.getAttribute('data-img-ref') || '').toLowerCase();
             if (!fname) return;
             for (var ri = 0; ri < _info.length; ri++) {

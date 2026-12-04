@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.620"
+APP_VER = "0.9.621"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -10705,6 +10705,14 @@ class ThreadView(_MouseGestureMixin, QWidget):
         return null;
     }
     window._resEl = _resEl;
+    /* el の中の sel。NGと分かる1行（.res.ng-mark）のレスは中身を <template class="ng-orig">
+       にしまっているので、そこも見る（「>文」「>画像名」の引用元がNGのレスでも見つける） */
+    function _ngIn(el, sel) {
+        var a = Array.from(el.querySelectorAll(sel));
+        var t = el.querySelector('template.ng-orig');
+        if (t && t.content) a = a.concat(Array.from(t.content.querySelectorAll(sel)));
+        return a;
+    }
     function showNo(no, x, y, fromEl) {
         var s = _resEl(no);
         if (s) showEl([s], x, y, fromEl);
@@ -10733,7 +10741,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             var no = parseInt(el.id.slice(1));
             if (isNaN(no) || !(no < selfNo) || seen[no]) return;
             seen[no] = 1;
-            var c = el.querySelector('.comment');
+            var c = _ngIn(el, '.comment')[0];
             if (!c) return;
             /* span.qt（引用行）を除いたテキストで検索 */
             var clone = c.cloneNode(true);
@@ -11027,12 +11035,12 @@ class ThreadView(_MouseGestureMixin, QWidget):
             if (isNaN(no) || !(no < selfNo) || seen[no]) return;
             seen[no] = 1;
             var found = false;
-            r.querySelectorAll('a[href], img[src]').forEach(function(a) {
+            _ngIn(r, 'a[href], img[src]').forEach(function(a) {
                 var u = (a.getAttribute('href') || a.getAttribute('src') || '').toLowerCase();
                 if (u.indexOf(fname) >= 0) found = true;
             });
             if (!found) {
-                r.querySelectorAll('.ul-fname').forEach(function(s) {
+                _ngIn(r, '.ul-fname').forEach(function(s) {
                     if ((s.textContent || '').toLowerCase().indexOf(fname) >= 0) found = true;
                 });
             }
