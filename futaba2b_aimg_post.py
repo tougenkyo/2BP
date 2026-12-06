@@ -578,9 +578,16 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         if _o.get("showThreadOwner"):
             topts["showThreadOwner"] = True
     if not resto:
-        # 保持期間（"時間:分"。空はあいもげの今の上限）・検閲の設定
+        # 保持期間（"時間:分"）・検閲の設定。
+        # 空はサイトと同じ既定（今の上限の半分）。上限を聞けなければ送らない（＝あいもげの上限）
         _o = (info or {}).get("aimg_thread_opts") or {}
         dur = str(_o.get("duration") or "").strip()
+        if not dur:
+            _dm = G.default_duration_minutes(G.thread_limits(fetcher, slug))
+            if _dm:
+                dur = f"{_dm // 60}:{_dm % 60:02d}"
+            else:
+                print("[AIMG] 保持期間の上限を聞けないので、保持期間を付けずに立てます（あいもげの上限）")
         if dur:
             m = re.fullmatch(r"(\d{1,4})[:：](\d{1,2})", dur)
             if not m or int(m.group(2)) >= 60:

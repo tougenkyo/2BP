@@ -863,6 +863,9 @@ class AppSettings:
         self.aimg_banner_hidden: bool = False     # あいもげのカタログの支援バナーを隠す（既定は出す。スレの中のバナーとは別）
         self.aimg_banner_bottom: bool = False     # あいもげの支援バナーをカタログの下に出す（既定は上）
         self.aimg_thread_banner_hidden: bool = False  # あいもげのスレの中の支援バナーを隠す（既定は出す。カタログとは別）
+        # あいもげのスレ立ての保持期間（"時間:分"）。利用者が変えた時だけ入る。
+        # 空はサイトと同じ既定（今の上限の半分）
+        self.aimg_thread_duration: str = ""
         # あいもげ: スレ本文の下に出す物（タグ・AIのタイトル・AIの要約）。あいもげの全部の板で共通。
         # 既定はタグだけ出す（v0.9.593 から。v0.9.592 は全部出していた）
         self.aimg_show_tags: bool = True
@@ -1451,6 +1454,7 @@ class AppSettings:
             self.aimg_banner_hidden = bool(raw.get("aimg_banner_hidden", False))
             self.aimg_banner_bottom = bool(raw.get("aimg_banner_bottom", False))
             self.aimg_thread_banner_hidden = bool(raw.get("aimg_thread_banner_hidden", False))
+            self.aimg_thread_duration = str(raw.get("aimg_thread_duration", "") or "")
             self.aimg_show_tags = bool(raw.get("aimg_show_tags", True))
             if int(raw.get("aimg_show_v", 0) or 0) >= 2:
                 self.aimg_show_ai_title = bool(raw.get("aimg_show_ai_title", False))
@@ -1730,6 +1734,7 @@ class AppSettings:
                         "aimg_banner_hidden": self.aimg_banner_hidden,
                         "aimg_banner_bottom": self.aimg_banner_bottom,
                         "aimg_thread_banner_hidden": self.aimg_thread_banner_hidden,
+                        "aimg_thread_duration": self.aimg_thread_duration,
                         "aimg_show_tags": self.aimg_show_tags,
                         "aimg_show_ai_title": self.aimg_show_ai_title,
                         "aimg_show_ai_summary": self.aimg_show_ai_summary,

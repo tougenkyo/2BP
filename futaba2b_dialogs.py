@@ -1618,7 +1618,9 @@ class PostDialog(QDialog):
         return w
 
     def _build_aimg_thread_extra(self) -> QWidget:
-        """保持期間（空ならあいもげの今の上限）とアンケート"""
+        """保持期間とアンケート。
+        保持期間は、利用者が前に変えた値（aimg_thread_duration）があればそれ、
+        無ければサイトと同じ既定（今の上限の半分）を、上限が届いた時に入れる"""
         from PySide6.QtGui import QIntValidator
         w = QWidget()
         h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(4)
@@ -1629,7 +1631,11 @@ class PostDialog(QDialog):
         self._aimg_dur_m.setValidator(QIntValidator(0, 59, self._aimg_dur_m))
         h.addWidget(self._aimg_dur_h); h.addWidget(QLabel("時間"))
         h.addWidget(self._aimg_dur_m); h.addWidget(QLabel("分"))
-        self._aimg_dur_lbl = QLabel("（空ならあいもげの今の上限）")
+        # 利用者が手で変えたか（変えた時だけ、次からもその値を使う）
+        self._aimg_dur_edited = False
+        for _e in (self._aimg_dur_h, self._aimg_dur_m):
+            _e.textEdited.connect(lambda _t: setattr(self, "_aimg_dur_edited", True))
+        self._aimg_dur_lbl = QLabel("（空なら上限の半分）")
         self._aimg_dur_lbl.setStyleSheet("color:#888;")
         h.addWidget(self._aimg_dur_lbl)
         h.addSpacing(10)
@@ -1662,12 +1668,15 @@ class PostDialog(QDialog):
     def _apply_aimg_limits(self, lim) -> None:
         try:
             if not isinstance(lim, dict):
-                self._aimg_dur_lbl.setText("（上限を聞けませんでした。空ならあいもげの今の上限）")
+                self._aimg_fill_duration(0, 0, 0)
+                self._aimg_dur_lbl.setText("（上限を聞けませんでした。空なら上限の半分）")
                 return
+            import futaba2b_aimg as _ag
             hi = round(float(lim.get("durationHours") or 0) * 60)
             lo = int(lim.get("minimumMinutes") or 0)
+            note = self._aimg_fill_duration(hi, lo, _ag.default_duration_minutes(lim))
             self._aimg_dur_lbl.setText(
-                f"（空なら上限 {hi // 60}:{hi % 60:02d}・最小{lo}分）" if hi else "（空ならあいもげの今の上限）")
+                (f"（上限 {hi // 60}:{hi % 60:02d}・最小{lo}分{note}）" if hi else "（空なら上限の半分）"))
             if lim.get("allowR18ThreadCreation"):
                 for c in (self._aimg_mod_sexual, self._aimg_mod_nsfw):
                     c.setEnabled(True)
@@ -1679,6 +1688,32 @@ class PostDialog(QDialog):
                     c.setEnabled(False)
         except RuntimeError:
             pass                    # 窓はもう閉じられた
+
+    def _aimg_fill_duration(self, hi: int, lo: int, dflt: int) -> str:
+        """保持期間の欄に、前に変えた値か既定（上限の半分）を入れる。ラベルに足す文を返す。
+        利用者がもう打ち始めていたら触らない。hi/lo/dflt は分（分からなければ 0）"""
+        if getattr(self, "_aimg_dur_edited", False):
+            return ""
+        if self._aimg_dur_h.text().strip() or self._aimg_dur_m.text().strip():
+            return ""
+        note = ""
+        mins = 0
+        saved = str(getattr(self._settings, "aimg_thread_duration", "") or "").strip()
+        m = re.fullmatch(r"(\d{1,4}):(\d{1,2})", saved)
+        if m and int(m.group(2)) < 60:
+            mins = int(m.group(1)) * 60 + int(m.group(2))
+            if hi and mins > hi:
+                mins, note = hi, f"・前回の {saved} は今の上限より長いので上限に"
+            elif lo and mins < lo:
+                mins, note = lo, f"・前回の {saved} は最小より短いので最小に"
+            else:
+                note = "・前回の指定"
+        elif dflt:
+            mins, note = dflt, "・サイトと同じく上限の半分"
+        if mins:
+            self._aimg_dur_h.setText(str(mins // 60))
+            self._aimg_dur_m.setText(f"{mins % 60:02d}")
+        return note
 
     def _edit_aimg_ng_words(self) -> None:
         cur = "\n".join(self._aimg_ng_words)
@@ -3639,6 +3674,12 @@ document.addEventListener('keydown',function(e){{
         _aopts = self._aimg_thread_opts()
         if _aopts:
             _info["aimg_thread_opts"] = _aopts   # あいもげのスレ立ての選択
+            # 保持期間を手で変えた時は、次のスレ立てでもその値を使う（空にしたら既定に戻す）
+            if getattr(self, "_aimg_dur_edited", False):
+                _nd = str(_aopts.get("duration") or "")
+                if _nd != self._settings.aimg_thread_duration:
+                    self._settings.aimg_thread_duration = _nd
+                    self._settings.save()
         _ropts = self._aimg_reply_opts()
         if _ropts:
             _info["aimg_reply_opts"] = _ropts    # あいもげの返信の選択

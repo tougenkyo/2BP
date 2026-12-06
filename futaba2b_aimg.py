@@ -898,6 +898,19 @@ def thread_limits(fetcher, slug: str, fresh: bool = False) -> Optional[dict]:
     return dict(d)
 
 
+def default_duration_minutes(lim) -> int:
+    """保持期間の既定（分）。サイトのスレ立てと同じく、今の上限の半分（最小より短くはしない）。
+    例: 上限 45.6 時間 → 22:48。上限が分からなければ 0"""
+    try:
+        hi = float((lim or {}).get("durationHours") or 0)
+        lo = int((lim or {}).get("minimumMinutes") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if hi <= 0:
+        return 0
+    return max(int(hi * 60 // 2), lo)
+
+
 # 検閲の設定（サイトのスレ立てと同じ既定。何も送らないと、あいもげは全部「禁止」で立てる）
 MODERATION_LEVELS = (("off", "無効"), ("lenient", "弱"), ("standard", "標準"), ("strict", "強"))
 
