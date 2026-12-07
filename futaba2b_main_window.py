@@ -298,10 +298,15 @@ class MainWindow(QMainWindow):
         self._del_queue    = DelRequestQueue(self._fetcher, self)
         self._del_queue.changed.connect(self._on_del_queue_changed)
         self._del_queue.finished.connect(self._on_del_queue_finished)
-        # 右ボタン＋ホイールのタブ移動。WebEngineの中のウィジェットが受け取る
-        # ホイールも拾えるよう、アプリ全体のフィルタとして入れる
+        # 右ボタン＋ホイールのタブ移動・横のボタン止め。以前はアプリ全体の
+        # フィルタだったが、全部のイベントが Python を通り、WebEngine の部品を
+        # まとめて消す時に止まる元になっていた。今はページの表示部品
+        # （watch_view_input）・タブの帯・返信ウインドウにだけ付ける。
         self._rb_wheel_armed = 0.0   # タブ移動直後（右クリックメニュー抑止）の時刻
-        QApplication.instance().installEventFilter(self)
+        import futaba2b_app_qt as _aq
+        _aq._INPUT_WATCHER = self
+        for _v in self.findChildren(QWebEngineView):    # この時点で作ってある物
+            _aq.watch_view_input(_v)
         self._ng_filter    = self._settings.ng_filter  # シングルトン参照
         self._bbsmenu_cats = []
         self._hist_visible = self._settings._app.get("hist_visible", True)
@@ -533,6 +538,7 @@ class MainWindow(QMainWindow):
         self._outer_tabs.setTabsClosable(False)  # WrapTabBar が自前描画
         self._outer_tabs.setMovable(False)
         self._outer_tabs.tabBar().setUsesScrollButtons(False)
+        self._outer_wrap_bar.installEventFilter(self)   # 右ボタン＋ホイール（eventFilter）
 
         # ── 上部バー: 自動更新 NG設定 板設定 設定 | − 100% + | [URL___________] ──
         top_bar = QWidget()
@@ -1219,6 +1225,7 @@ class MainWindow(QMainWindow):
             lambda idx, _pane=pane: self._on_inner_tab_changed(_pane, idx))
         pane._tabs.tabBar().tabBarClicked.connect(
             lambda idx, _pane=pane: self._on_tab_clicked(_pane, idx))
+        pane._tabs.tabBar().installEventFilter(self)   # 右ボタン＋ホイール（eventFilter）
         # 閉じたタブをスタックに積む
         pane.tab_closing.connect(self._on_tab_closing)
         pane.tab_closing.connect(self._ar_mgr.remove_by_view)
@@ -3526,6 +3533,15 @@ class MainWindow(QMainWindow):
         マウスの横のボタン（戻る・進む）を 2BP 自身が描くページに渡さないのもここ。"""
         try:
             _t = ev.type()
+            # ページの表示部品が中に部品（Chromium の描画部品）を作ったら、そちらにも
+            # 見張りを付ける。マウスやホイールを受け取るのはこの中の部品
+            # （レンダラーが入れ替わると作り直されることがある）
+            if _t == QEvent.Type.ChildAdded:
+                if isinstance(obj, QWebEngineView):
+                    _c = ev.child()
+                    if _c is not None and _c.isWidgetType():
+                        _c.installEventFilter(self)
+                return False
             # マウスの「戻る」「進む」ボタン（横のボタン）は、スレ・カタログ・板内検索・
             # 画像の表示に渡さない。どれも描き直すたびに一時ファイルを作り直して前の
             # ファイルを消すので、Chromium が履歴を戻ると消えたファイルを読みに行って
@@ -3987,6 +4003,8 @@ class MainWindow(QMainWindow):
         # 投稿後最下部スクロールは ThreadView._scroll_bottom_after_update フラグで
         # 更新完了後に行う（_on_success 内でセット）。旧 scroll_after_post の
         # 固定遅延スクロールは更新完了前に走り最下部に届かないため接続しない。
+        # 返信ウインドウが前面の時のホイールを、カーソルの下のスレへ回す（eventFilter）
+        dlg.installEventFilter(self)
         dlg.setModal(False); dlg.show()
 
     def _pin_posted_tab(self, resto: int, _tries: int = 0):
@@ -4074,6 +4092,7 @@ class MainWindow(QMainWindow):
         # 新スレのタブが開くのは投稿成功の少しあとなので、_pin_posted_tab 側で
         # 開かれるのを待ってから留める。
         _dlg.pin_after_post.connect(lambda no: self._pin_posted_tab(int(no)))
+        _dlg.installEventFilter(self)   # ホイールをカーソルの下のスレへ（eventFilter）
         _dlg.show()
 
     def _open_image_tab(self, url: str, img_list: list, idx: int):
@@ -5900,8 +5919,9 @@ class MainWindow(QMainWindow):
 
         # 閉じた時にページ→プロファイルの順で片付けるビュー（今まではビューだけが
         # 消え、ページとプロファイルは終了まで残っていた）
-        from futaba2b_app_qt import _RendererWatch, _OwnPageWebView
+        from futaba2b_app_qt import _RendererWatch, _OwnPageWebView, watch_view_input
         view = _OwnPageWebView(page, self)
+        watch_view_input(view)      # 右ボタン＋ホイールのタブ移動
         # 表示を作る部分（レンダラー）が落ちたら、ログに書いて同じログを開き直す
         view._renderer_watch = _RendererWatch(
             view, page, lambda _l=tab_label[:20]: f"ログ {_l}",

@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.624"
+APP_VER = "0.9.625"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -490,6 +490,31 @@ def _release_web_page(view, page, profile, blank_parent=None,
         QTimer.singleShot(1500, _teardown)     # loadFinished が来ない時の保険
     except Exception:
         _teardown()
+
+
+# 右ボタン＋ホイールのタブ移動・横のボタン（戻る/進む）止め・タブ移動後の
+# 右クリックメニュー止めの見張り（MainWindow が自分を入れる）。
+# 以前はアプリ全体のフィルタで、画面の処理の全部のイベント（タイマー・描画・
+# 部品の破棄の通知…）が Python を通っていた。WebEngine の部品をまとめて消す時に
+# その通知ごとに Python の順番待ち（GIL）が起き、7秒ほど止まった記録がある
+# （12/3 サブ機）。今はページの表示部品とタブの帯など、要る所にだけ付ける。
+_INPUT_WATCHER = None
+
+
+def watch_view_input(view) -> None:
+    """ページの表示部品（QWebEngineView）に見張りを付ける。
+    マウスやホイールを実際に受け取るのは、ビューが中に作る部品（Chromium の
+    描画部品）なので、今ある子にも付け、後から作られる子は ChildAdded で
+    付ける（MainWindow.eventFilter）。"""
+    w = _INPUT_WATCHER
+    if w is None or view is None:
+        return
+    try:
+        view.installEventFilter(w)
+        for c in view.findChildren(QWidget):
+            c.installEventFilter(w)
+    except RuntimeError:
+        pass
 
 
 class _OwnPageWebView(QWebEngineView):
@@ -5299,12 +5324,30 @@ _IME_UNDERLINE_FILTER = None
 
 
 def install_ime_underline(app) -> None:
-    """変換中の文字を下線で示すようにする（アプリ全体にひとつ）"""
+    """変換中の文字を下線で示すようにする（アプリ全体にひとつ）。
+    以前はアプリ全体のフィルタで、全部のイベントが Python を通っていた。
+    変換の中身（InputMethod）はフォーカスのある部品にだけ届くので、入力欄が
+    フォーカスを得た時にその入力欄にだけ付ける（focusChanged はシグナルなので、
+    イベントのたびには呼ばれない）。"""
     global _IME_UNDERLINE_FILTER
     if _IME_UNDERLINE_FILTER is not None or app is None:
         return
     _IME_UNDERLINE_FILTER = _ImeUnderlineFilter(app)
-    app.installEventFilter(_IME_UNDERLINE_FILTER)
+    app.focusChanged.connect(_ime_attach_on_focus)
+
+
+def _ime_attach_on_focus(_old, new) -> None:
+    f = _IME_UNDERLINE_FILTER
+    if f is None or new is None:
+        return
+    try:
+        from PySide6.QtWidgets import QPlainTextEdit as _QPTE
+        if (isinstance(new, (QLineEdit, QTextEdit, _QPTE))
+                and not new.property("_ime_ul")):
+            new.installEventFilter(f)
+            new.setProperty("_ime_ul", True)
+    except RuntimeError:
+        pass
 
 
 def _flicker_fix_on(w) -> bool:
@@ -6389,7 +6432,7 @@ class BoardPane(QWidget):
                 if _frags_r and getattr(w, '_thread_page_live', False):
                     import json as _json_r
                     w._pending_frags = []
-                    w._view.page().runJavaScript(
+                    w._run_reply_append_js(
                         f"appendNewReplies({_json_r.dumps(_frags_r, ensure_ascii=False)});"
                         + w._expiry_sync_js(w._thread))
                 else:
@@ -8169,6 +8212,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._channel.registerObject("bridge", self._bridge)
         self._page.setWebChannel(self._channel)
         self._view = QWebEngineView(self._page, self)
+        watch_view_input(self._view)
         # 表示を作る部分（レンダラー）が落ちたら、ログに書いて手元のスレから描き直す
         self._renderer_watch = _RendererWatch(
             self, self._page, lambda: f"スレ No.{self._thread_no}",
@@ -10168,7 +10212,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # JSON配列として渡す（エスケープ込み）
         frags_json = json.dumps(fragments, ensure_ascii=False)
         js = f"appendNewReplies({frags_json});" + self._expiry_sync_js(thread)
-        self._view.page().runJavaScript(js)
+        self._run_reply_append_js(js)
 
         # 新着の追記と同じタイミングで、消えたレスも書き換える
         if _newly_deleted:
@@ -11743,6 +11787,50 @@ class ThreadView(_MouseGestureMixin, QWidget):
                          'var s=document.getElementById("__anch");if(s)s.remove();')
 
 
+    def _view_mode_now(self):
+        """モードボタンで今選ばれているモード（返信は ""）。ボタンが無ければ None"""
+        grp = getattr(self, '_mode_grp', None)
+        if grp is None:
+            return None
+        b = grp.checkedButton()
+        return (b.property("mode") or "") if b else ""
+
+    def _mode_render_stale(self, mode: str) -> bool:
+        """画像/引用モードの描き直しが、もう選ばれていないモード向けかどうか。
+        更新のあとの描き直しは window.scrollY を聞いてから（非同期）走るので、
+        その間に返信モードへ切り替えると、返信のページを画像モードで上書きして
+        いた（ボタンは「返信」のまま・新着はグリッドの下に足される）。"""
+        cur = self._view_mode_now()
+        if cur is None or cur == mode:
+            return False
+        _nm = {"": "返信", "image": "画像", "quote": "引用"}
+        _no = self._thread.no if getattr(self, '_thread', None) else 0
+        print(f"[モード] No.{_no} {_nm.get(mode, mode)}モードの描き直しをやめた"
+              f"（今は{_nm.get(cur, cur)}モード）")
+        return True
+
+    def _run_reply_append_js(self, js: str):
+        """返信モードのページへ新着を足すJS（appendNewReplies…）を流す。
+        ページが画像/引用モードのままだと、レスがグリッドの下へ足されて
+        しまうので、その時は足さずに今のモードで描き直す（念のための立て直し）。"""
+        wrapped = ("(function(){var b=document.body;"
+                   "if(b&&/(^|\\s)m-(image|quote)(\\s|$)/.test(b.className))return 'mismatch';"
+                   + js + "\nreturn '';})()")
+        def _cb(r, _self=self):
+            if r != 'mismatch':
+                return
+            try:
+                cur = _self._view_mode_now()
+                if cur is None or cur in ("image", "quote"):
+                    return
+                _no = _self._thread.no if _self._thread else 0
+                print(f"[モード] No.{_no} 返信モードなのにページが画像/引用モード"
+                      " → 新着は足さずに返信モードで描き直す")
+                _self._set_view_mode(cur)
+            except RuntimeError:
+                pass    # タブが閉じられた
+        _safe_run_js(self._view, wrapped, _cb)
+
     def _set_view_mode(self, mode: str):
         """返信モード / 画像モード / 引用モードを切り替える"""
         # ツールバーのモードボタンを同期（シグナルをブロックして再帰防止）
@@ -12329,6 +12417,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         """引用ツリーモード: 返信関係をツリー表示"""
         if not self._thread:
             return
+        if self._mode_render_stale("quote"):
+            return
         import re as _re
         res_list = self._thread.res_list
         if not res_list:
@@ -12465,6 +12555,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         返信/画像モードからの切替でも、引用CSSをheadへ注入してから body を入れ替えるので
         ページ再読込は不要。DOMが未ロードのときのみフルレンダーにフォールバックする。"""
         if not self._thread: return
+        if self._mode_render_stale("quote"): return
         if not getattr(self, '_thread_page_live', False):
             self._render_quote_mode()
             return
@@ -12727,6 +12818,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
 
     def _render_image_mode(self):
         if not self._thread: return
+        if self._mode_render_stale("image"): return
         _entries = self._image_mode_entries()
         self._gallery_list = [{'url': it['url'], 'thumb': it['thumb'],
                                'res_no': it['res'].no, 'name': it['name']}
@@ -12777,6 +12869,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         返信/引用モードからの切替でも、グリッドCSSをheadへ注入してから body を入れ替えるので
         ページ再読込は不要。DOMが未ロードのときのみフルレンダーにフォールバックする。"""
         if not self._thread: return
+        if self._mode_render_stale("image"): return
         if not getattr(self, '_thread_page_live', False):
             self._render_image_mode()
             return
@@ -14655,6 +14748,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._channel.registerObject("bridge", self._bridge)
         self._page.setWebChannel(self._channel)
         self._view = _CatalogWebView(self._page, self)
+        watch_view_input(self._view)
         # 表示を作る部分（レンダラー）が落ちたら、ログに書いて手元の一覧から描き直す
         self._renderer_watch = _RendererWatch(
             self, self._page,
@@ -16795,6 +16889,7 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         self._channel.registerObject("bridge", self._bridge)
         self._page.setWebChannel(self._channel)
         self._view = _CatalogWebView(self._page, self)
+        watch_view_input(self._view)
         # 表示を作る部分（レンダラー）が落ちたら、ログに書いて手元の結果から描き直す
         self._renderer_watch = _RendererWatch(
             self, self._page,
@@ -18125,7 +18220,7 @@ class AutoRefreshManager(QObject):
                         view._pending_frags.extend(fragments)
                 elif fragments:
                     frags_json = json.dumps(fragments, ensure_ascii=False)
-                    view._view.page().runJavaScript(
+                    view._run_reply_append_js(
                         f"appendNewReplies({frags_json});" + view._expiry_sync_js(thread))
                 else:
                     view._view.page().runJavaScript(
@@ -19242,6 +19337,7 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         # 読める設定 → _shared_web_profile）。ページはこのタブの子（プロファイルより先に消える）
         profile = _shared_web_profile()
         self._view = _ImageWebView(_DebugPage(profile, self), self)
+        watch_view_input(self._view)
         # 表示を作る部分（レンダラー）が落ちたら、ログに書いて今の画像を出し直す
         self._renderer_watch = _RendererWatch(
             self, self._view.page(),
