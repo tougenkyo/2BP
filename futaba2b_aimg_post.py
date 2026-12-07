@@ -548,6 +548,10 @@ def post(fetcher, board, resto: int, comment: str, email: str = "",
         files.append((p.read_bytes(), p.name, fetcher._guess_mime(str(p)), "file"))
     if oekaki_b64:
         files.append((base64.b64decode(oekaki_b64), "oekaki.png", "image/png", "oekaki"))
+    # あいもげのスレ立ては添付が要る（API の CreateThreadBody は attachmentId か attachmentIds が必須。
+    # 無いと 400 VALIDATION_ERROR「リクエストの形式が正しくありません」としか返らない）
+    if not resto and not files:
+        return False, "あいもげのスレ立てには画像か動画（または手書き）が要ります。", 0
     for data, name, _m, _s in files:
         if len(data) > max_file:
             return False, (f"添付が大きすぎます（{len(data) // 1024:,}KB。"
