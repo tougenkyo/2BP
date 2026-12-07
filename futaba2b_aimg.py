@@ -588,15 +588,20 @@ def _media_html(post: dict, slug: str, box: int) -> str:
             f'width="{w}" height="{h}" hspace="20" alt="" loading="lazy"></a>')
 
 
-def _info_html(post: dict, no: int, show_id: bool) -> str:
-    """日時・ID・No.・そうだね（ふたばの cnw / cno / sod と同じ形）"""
+def _info_html(post: dict, no: int, show_id: bool, is_op: bool = False) -> str:
+    """日時・ID・No.・そうだね（ふたばの cnw / cno / sod と同じ形）。
+    ID表示で立てたスレ（forceDisplayId）のスレ主は、ふたばのID表示スレと同じく
+    日時を <a href="mailto:id表示"> で囲み、ID はその外に出す。
+    （メール欄が無いと「IDが出ちゃったスレ」と見られ、タブがピンクになっていた）"""
     dt = futaba_datetime(post.get("createdAt", ""))
     did = post.get("displayId")
-    if did and (show_id or post.get("displayIdSource")):
-        dt += f" ID:{did}"
-    dt_e = _html.escape(dt)
-    if post.get("sage"):
-        dt_e = f'<a href="mailto:sage">{dt_e}</a>'
+    id_part = f" ID:{did}" if did and (show_id or post.get("displayIdSource")) else ""
+    if is_op and show_id:
+        dt_e = f'<a href="mailto:id表示">{_html.escape(dt)}</a>{_html.escape(id_part)}'
+    elif post.get("sage"):
+        dt_e = f'<a href="mailto:sage">{_html.escape(dt + id_part)}</a>'
+    else:
+        dt_e = _html.escape(dt + id_part)
     sd = int(post.get("sodaneCount") or 0)
     sod = f"そうだねx{sd}" if sd > 0 else "+"
     owner = ' <span class="aimg-owner">[スレ主]</span>' if post.get("showThreadOwner") else ""
@@ -703,7 +708,7 @@ def build_thread_html(data: dict, board, no: int, now: float,
     out.append(f'<div class="thre" data-res="{no}" data-tid="{data.get("id", "")}" '
                f'data-pid="{op.get("id", "")}">')
     out.append(_media_html(op, slug, _OP_THUMB_MAX))
-    out.append(_info_html(op, no, show_id))
+    out.append(_info_html(op, no, show_id, is_op=True))
     _bq = body_to_blockquote(op.get("body", ""), _extra_lines(op))
     _ai = _ai_lines_html(data, show)
     if _ai:
