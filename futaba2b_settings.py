@@ -944,6 +944,16 @@ class AppSettings:
         self.video_volume: int             = 80      # 動画音量 (0-100)
         self.video_save_panel_open: bool   = False   # 動画プレーヤーの保存先パネルを開いておく
         self.video_loop: bool              = True    # 動画を最後まで再生したら頭から繰り返す（動画の窓・画像タブ）
+        # 動画の窓の大きさ: 0=決まったサイズ（video_window_w×h）/ 1=元の動画のサイズ / 2=前回閉じた時のサイズ
+        self.video_window_size_mode: int   = 0
+        self.video_window_w: int           = 720     # 決まったサイズ（窓の中の幅・高さ。操作バー込み）
+        self.video_window_h: int           = 460
+        self.video_window_max_w: int       = 0       # 最大の幅・高さ（0=画面に収まるまで）
+        self.video_window_max_h: int       = 0
+        self.video_window_last_w: int      = 720     # 前回閉じた時の大きさ（size_mode=2 の時だけ覚える）
+        self.video_window_last_h: int      = 460
+        self.video_close_middle: bool      = True    # 映像をホイールクリックで動画の窓を閉じる
+        self.video_close_esc: bool         = True    # Esc キーで動画の窓を閉じる
         self.ul_video_thumb: bool          = False   # あぷの動画（mp4）のサムネを1コマ目から作る（見えた物だけ・20MBまで。既定は切）
         # AI要約（Gemini。futaba2b_ai）。既定は使わない。API キーは設定ファイルではなく
         # data/ai_key.json に暗号化して置く
@@ -1513,6 +1523,10 @@ class AppSettings:
                 ("img_overlay_res", False), ("img_overlay_info", False),
                 ("image_window_on_top", False), ("video_window_on_top", False),
                 ("video_volume", 80), ("video_save_panel_open", False), ("video_loop", True), ("ul_video_thumb", False),
+                ("video_window_size_mode", 0), ("video_window_w", 720), ("video_window_h", 460),
+                ("video_window_max_w", 0), ("video_window_max_h", 0),
+                ("video_window_last_w", 720), ("video_window_last_h", 460),
+                ("video_close_middle", True), ("video_close_esc", True),
                 ("ai_summary_enabled", False), ("ai_gemini_model", "gemini-flash-lite-latest"),
                 ("ai_summary_length", 1),
                 ("update_skip_css", True), ("update_skip_theme", True),
@@ -1827,6 +1841,9 @@ class AppSettings:
             "img_overlay_res", "img_overlay_info",
             "image_window_on_top", "video_window_on_top",
             "video_volume", "video_save_panel_open", "video_loop", "ul_video_thumb",
+            "video_window_size_mode", "video_window_w", "video_window_h",
+            "video_window_max_w", "video_window_max_h", "video_window_last_w", "video_window_last_h",
+            "video_close_middle", "video_close_esc",
             "ai_summary_enabled", "ai_gemini_model", "ai_summary_length", "ai_model_v", "update_skip_css",
             "update_skip_theme",
             "image_resize_use", "image_resize_size", "show_image_external",

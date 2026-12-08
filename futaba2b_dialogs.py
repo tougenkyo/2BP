@@ -6686,6 +6686,43 @@ class AppSettingsDialog(QDialog):
             "どちらの場合も拡大率は後から変更でき、前へ/次へでは引き継がれます。")
         ivf.addRow(self._image_open_actual)
 
+        # ── 動画の窓（要望4022）──
+        g_vid = QGroupBox("動画の窓"); f1.addWidget(g_vid)
+        vdf = QFormLayout(g_vid)
+        self._video_size_mode = _combo(
+            ["決まったサイズ", "元の動画のサイズ", "前回閉じた時のサイズ"],
+            tip="動画の窓を開く時の大きさ\n"
+                "決まったサイズ = 下の幅×高さで開く（今までは 720×460）\n"
+                "元の動画のサイズ = 映像がそのままの大きさで映るように合わせる\n"
+                "　　　　　　　　　 （最大より大きい動画は縦横の比を保って縮める）\n"
+                "前回閉じた時のサイズ = 最後に閉じた時の大きさで開く")
+        vdf.addRow("開く時の大きさ:", self._video_size_mode)
+        _vsz = QHBoxLayout()
+        self._video_w = _spin(320, 7680, " px", width=90, step=10)
+        self._video_h = _spin(200, 4320, " px", width=90, step=10)
+        _vsz.addWidget(self._video_w); _vsz.addWidget(QLabel("×")); _vsz.addWidget(self._video_h)
+        _vsz.addStretch()
+        _vsz_w = QWidget(); _vsz_w.setLayout(_vsz); _vsz.setContentsMargins(0, 0, 0, 0)
+        _vsz_w.setToolTip("「決まったサイズ」の時の窓の幅×高さ（下の操作バーも含む）")
+        vdf.addRow("決まったサイズ:", _vsz_w)
+        _vmx = QHBoxLayout()
+        self._video_max_w = _spin(0, 7680, " px", width=90, step=10)
+        self._video_max_h = _spin(0, 4320, " px", width=90, step=10)
+        for _sp in (self._video_max_w, self._video_max_h):
+            _sp.setSpecialValueText("画面まで")
+        _vmx.addWidget(self._video_max_w); _vmx.addWidget(QLabel("×")); _vmx.addWidget(self._video_max_h)
+        _vmx.addStretch()
+        _vmx_w = QWidget(); _vmx_w.setLayout(_vmx); _vmx.setContentsMargins(0, 0, 0, 0)
+        _vmx_w.setToolTip("動画の窓の最大の幅×高さ（どの開き方でもこれより大きくしない）\n"
+                          "0（画面まで）= 画面に収まる大きさまで")
+        vdf.addRow("最大サイズ:", _vmx_w)
+        self._video_size_mode.currentIndexChanged.connect(
+            lambda i: _vsz_w.setEnabled(i == 0))
+        self._video_close_middle = QCheckBox("映像をホイールクリックすると閉じる")
+        self._video_close_esc = QCheckBox("Esc キーで閉じる")
+        vdf.addRow(self._video_close_middle)
+        vdf.addRow(self._video_close_esc)
+
         # ── 自分のレス ──
         g_self = QGroupBox("自分のレス"); f1.addWidget(g_self); sf = QFormLayout(g_self)
         self._self_res_highlight   = QCheckBox("自分のレスを青帯でハイライト表示する（新着赤より優先）")
@@ -7846,6 +7883,15 @@ class AppSettingsDialog(QDialog):
             getattr(s, "uploader_insert_to_comment", True))
         self._ul_video_thumb.setChecked(bool(getattr(s, "ul_video_thumb", False)))
         self._image_open_actual.setChecked(getattr(s, "image_open_actual_size", False))
+        _vm = int(getattr(s, "video_window_size_mode", 0) or 0)
+        self._video_size_mode.setCurrentIndex(_vm if 0 <= _vm <= 2 else 0)
+        self._video_w.setValue(int(getattr(s, "video_window_w", 720) or 720))
+        self._video_h.setValue(int(getattr(s, "video_window_h", 460) or 460))
+        self._video_w.parentWidget().setEnabled(self._video_size_mode.currentIndex() == 0)
+        self._video_max_w.setValue(int(getattr(s, "video_window_max_w", 0) or 0))
+        self._video_max_h.setValue(int(getattr(s, "video_window_max_h", 0) or 0))
+        self._video_close_middle.setChecked(bool(getattr(s, "video_close_middle", True)))
+        self._video_close_esc.setChecked(bool(getattr(s, "video_close_esc", True)))
         self._recent_closed_max.setValue(getattr(s, "recent_closed_max", 30))
         self._recent_closed_split_auto.setChecked(
             getattr(s, "recent_closed_split_auto", False))
@@ -8086,6 +8132,13 @@ class AppSettingsDialog(QDialog):
         s.uploader_insert_to_comment = self._uploader_insert.isChecked()
         s.ul_video_thumb          = self._ul_video_thumb.isChecked()
         s.image_open_actual_size  = self._image_open_actual.isChecked()
+        s.video_window_size_mode  = self._video_size_mode.currentIndex()
+        s.video_window_w          = self._video_w.value()
+        s.video_window_h          = self._video_h.value()
+        s.video_window_max_w      = self._video_max_w.value()
+        s.video_window_max_h      = self._video_max_h.value()
+        s.video_close_middle      = self._video_close_middle.isChecked()
+        s.video_close_esc         = self._video_close_esc.isChecked()
         s.recent_closed_max       = self._recent_closed_max.value()
         s.recent_closed_split_auto = self._recent_closed_split_auto.isChecked()
         s.recent_images_max       = self._recent_images_max.value()

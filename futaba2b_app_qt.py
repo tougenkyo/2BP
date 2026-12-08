@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.625"
+APP_VER = "0.9.626"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7318,6 +7318,15 @@ def _video_loop_setting(settings) -> bool:
     return bool(getattr(settings, "video_loop", True)) if settings is not None else True
 
 
+def _video_setting(settings, key: str, default):
+    """動画の窓の設定（設定が無い・壊れた値なら既定）。default と同じ型で返す"""
+    v = getattr(settings, key, default) if settings is not None else default
+    try:
+        return type(default)(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _save_video_loop_setting(settings, on: bool):
     if settings is None:
         return
@@ -7381,7 +7390,10 @@ class VideoPlayerWindow(QWidget):
         self._settings = settings
         fname = url.rstrip('/').split('/')[-1]
         self.setWindowTitle(f"動画: {fname}")
-        self.resize(720, 460)
+        self._size_mode = int(_video_setting(settings, "video_window_size_mode", 0))
+        self._size_done = False         # 元の動画のサイズに合わせ終えた
+        self._mid_pressed = False       # ホイールボタンをこの窓の映像の上で押した
+        self.resize(*self._initial_size())
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._tmp_path: str | None = None
 
@@ -7534,6 +7546,16 @@ class VideoPlayerWindow(QWidget):
         _apply_video_loop(self._player, self._loop_chk.isChecked())
         self._player.mediaStatusChanged.connect(
             lambda st: _video_loop_restart(self._player, st, self._loop_chk.isChecked()))
+        # 元の動画のサイズで開く: 映像の大きさが分かった所で窓を合わせる
+        try:
+            self._video.videoSink().videoSizeChanged.connect(self._on_video_size)
+        except (AttributeError, RuntimeError):
+            pass
+        self._player.mediaStatusChanged.connect(lambda _st: self._on_video_size())
+        # ホイールクリック・Esc で閉じる。映像は中の別の窓（QWindow）に描かれ、
+        # マウスやキーはそちらへ届くので、そこにも見張りを付ける（_watch_close_inputs）
+        self._video.installEventFilter(self)
+        self._lbl_load.installEventFilter(self)
 
         self._dur     = 0
         self._seeking = False
@@ -7765,6 +7787,148 @@ class VideoPlayerWindow(QWidget):
         super().resizeEvent(e)
         self._place_toast()
 
+    # ── 窓の大きさ（設定「動画の窓」）──────────────────────────────────────
+    def _avail_rect(self):
+        scr = self.screen() or QGuiApplication.primaryScreen()
+        return scr.availableGeometry()
+
+    def _frame_extra(self):
+        """窓の枠（タイトルバー・縁）の分。表示前は見積もり"""
+        try:
+            fg, g = self.frameGeometry(), self.geometry()
+            if self.isVisible() and fg.height() > g.height():
+                return fg.width() - g.width(), fg.height() - g.height()
+        except RuntimeError:
+            pass
+        return 16, 39
+
+    def _max_size(self):
+        """窓の中の最大の幅・高さ（設定の最大と、画面に収まる大きさの小さい方）"""
+        av = self._avail_rect()
+        fx, fy = self._frame_extra()
+        mw, mh = av.width() - fx, av.height() - fy
+        sw = _video_setting(self._settings, "video_window_max_w", 0)
+        sh = _video_setting(self._settings, "video_window_max_h", 0)
+        if sw > 0:
+            mw = min(mw, sw)
+        if sh > 0:
+            mh = min(mh, sh)
+        return max(320, mw), max(240, mh)
+
+    def _initial_size(self):
+        """開く時の大きさ。元の動画のサイズの時は、分かるまで今までの大きさ"""
+        if self._size_mode == 0:
+            w = _video_setting(self._settings, "video_window_w", 720)
+            h = _video_setting(self._settings, "video_window_h", 460)
+        elif self._size_mode == 2:
+            w = _video_setting(self._settings, "video_window_last_w", 720)
+            h = _video_setting(self._settings, "video_window_last_h", 460)
+        else:
+            w, h = 720, 460
+        mw, mh = self._max_size()
+        return max(320, min(w, mw)), max(200, min(h, mh))
+
+    def _on_video_size(self, *_a):
+        """映像の大きさが分かった → 「元の動画のサイズ」なら窓を合わせる（1回だけ）"""
+        if self._size_mode != 1 or self._size_done:
+            return
+        vw = vh = 0
+        try:
+            sz = self._video.videoSink().videoSize()
+            vw, vh = sz.width(), sz.height()
+        except (AttributeError, RuntimeError):
+            pass
+        if vw <= 0 or vh <= 0:
+            try:
+                from PySide6.QtMultimedia import QMediaMetaData
+                r = self._player.metaData().value(QMediaMetaData.Key.Resolution)
+                vw, vh = r.width(), r.height()
+            except Exception:
+                return
+        if vw <= 0 or vh <= 0:
+            return
+        self._size_done = True
+        self._fit_to_video(vw, vh)
+
+    def _fit_to_video(self, vw: int, vh: int):
+        """映像が vw×vh で収まる大きさにする（最大を超えるなら縦横の比を保って縮める）"""
+        if self.isMaximized() or self.isFullScreen():
+            return
+        panel = getattr(self, "_folder_panel", None)
+        chrome = 34 + (panel.height() if panel is not None and panel.isVisible() else 0)
+        mw, mh = self._max_size()
+        sc = min(1.0, mw / vw, max(1, mh - chrome) / vh)
+        w = max(320, round(vw * sc))
+        h = max(240, round(vh * sc)) + chrome
+        self.resize(w, h)
+        self._keep_on_screen()
+        print(f"[VID] 窓を元の動画のサイズに合わせた: 動画 {vw}×{vh} → 窓の中 {self.width()}×{self.height()}"
+              + ("（最大に合わせて縮めた）" if sc < 1.0 else ""), flush=True)
+
+    def _keep_on_screen(self):
+        """大きくした窓が画面からはみ出したら、収まる所へずらす"""
+        try:
+            av = self._avail_rect()
+            fg = self.frameGeometry()
+            x = min(max(fg.x(), av.x()), max(av.x(), av.x() + av.width() - fg.width()))
+            y = min(max(fg.y(), av.y()), max(av.y(), av.y() + av.height() - fg.height()))
+            if (x, y) != (fg.x(), fg.y()):
+                self.move(x, y)
+        except RuntimeError:
+            pass
+
+    # ── ホイールクリック・Esc で閉じる ───────────────────────────────────
+    def _watch_close_inputs(self):
+        """映像の中の部品と、映像を描く中の窓（QWindow）に見張りを付ける"""
+        try:
+            for w in self._video.findChildren(QWidget):
+                w.installEventFilter(self)
+            top = self.windowHandle()
+            if top is None:
+                return
+            for qw in QGuiApplication.allWindows():
+                if qw is top:
+                    continue
+                p = qw.parent()
+                while p is not None and p is not top:
+                    p = p.parent()
+                if p is top:
+                    qw.installEventFilter(self)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _esc_close(self) -> bool:
+        if not _video_setting(self._settings, "video_close_esc", True):
+            return False
+        QTimer.singleShot(0, self.close)
+        return True
+
+    def eventFilter(self, obj, ev):
+        try:
+            t = ev.type()
+            if (t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                    and ev.button() == Qt.MouseButton.MiddleButton
+                    and _video_setting(self._settings, "video_close_middle", True)):
+                self._mid_pressed = True
+                return True
+            if (t == QEvent.Type.MouseButtonRelease
+                    and ev.button() == Qt.MouseButton.MiddleButton and self._mid_pressed):
+                self._mid_pressed = False
+                QTimer.singleShot(0, self.close)    # 離した時に閉じる
+                return True
+            if (t == QEvent.Type.KeyPress and ev.key() == Qt.Key.Key_Escape
+                    and self._esc_close()):
+                return True
+        except (AttributeError, RuntimeError):
+            pass
+        return super().eventFilter(obj, ev)
+
+    def keyPressEvent(self, e):
+        # 操作バーの部品（スライダー等）が使わなかった Esc もここへ来る
+        if e.key() == Qt.Key.Key_Escape and self._esc_close():
+            return
+        super().keyPressEvent(e)
+
     def _start_local(self, path: str):
         """ダウンロード完了後にローカルファイルを再生"""
         import os as _os
@@ -7775,6 +7939,7 @@ class VideoPlayerWindow(QWidget):
         self._update_save_enabled()    # ここで保存ボタンが押せるようになる
         print("[VID] win: setVideoOutput", flush=True)
         self._player.setVideoOutput(self._video)
+        QTimer.singleShot(0, self._watch_close_inputs)
         print("[VID] win: setSource", flush=True)
         self._player.setSource(QUrl.fromLocalFile(path))
         print("[VID] win: play", flush=True)
@@ -7786,6 +7951,7 @@ class VideoPlayerWindow(QWidget):
         self._lbl_load.hide()
         self._video.show()
         self._player.setVideoOutput(self._video)
+        QTimer.singleShot(0, self._watch_close_inputs)
         # あいもげの動画は仮の住所なので、本当の置き場から流す
         self._player.setSource(QUrl(aimg_external_url(url)))
         self._player.play()
@@ -7854,6 +8020,8 @@ class VideoPlayerWindow(QWidget):
         # 表示のたびに当て直す（作り直された時も前面のままにする）
         if getattr(self, "_ontop_chk", None) is not None:
             set_window_on_top(self, self._ontop_chk.isChecked())
+        if getattr(self, "_video", None) is not None:
+            QTimer.singleShot(0, self._watch_close_inputs)
 
     def _on_video_volume_changed(self, v: int):
         """音量スライダー変更 → audio反映 + 設定へ保存（再起動後も維持）"""
@@ -7865,6 +8033,16 @@ class VideoPlayerWindow(QWidget):
 
     def closeEvent(self, event):
         self._closed = True   # BGスレッドがemit前にチェックするフラグ
+        # 「前回閉じた時のサイズ」で開く設定なら、今の大きさを覚える
+        if (getattr(self, "_size_mode", 0) == 2 and self._settings is not None
+                and not (self.isMaximized() or self.isFullScreen())):
+            try:
+                if (self._settings.video_window_last_w, self._settings.video_window_last_h)                         != (self.width(), self.height()):
+                    self._settings.video_window_last_w = self.width()
+                    self._settings.video_window_last_h = self.height()
+                    self._settings.save()
+            except Exception:
+                pass
         if hasattr(self, '_player'):
             try:
                 # ロード中クローズでもクラッシュしない破棄順序（0xC0000005対策）
