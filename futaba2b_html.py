@@ -2650,13 +2650,23 @@ def render_res(res, is_op: bool, img_list: list, uploaders: list = None,
                         f'{_e(res.image_name)}</a>')
                 fi_sub = f'<div class="fi-sub">{_lnk}{_mlabel}-{sz_str}</div>'
         else:
-            gl  = f"https://lens.google.com/uploadbyurl?url={urllib.parse.quote(res.image_url, safe='')}"
-            a2d = f"https://ascii2d.net/search/url/{urllib.parse.quote(res.image_url, safe='')}"
+            # 画像検索には外から取れる URL を渡す。あいもげの画像は 2BP の中の仮の住所
+            # （サイトでは HTML のページが返る＝Google 等が「画像がありません」になる）なので、本当の置き場へ
+            _srch_url = res.image_url
+            if "nijiurachan.net/b/" in _srch_url:
+                try:
+                    from futaba2b_aimg import real_image_url as _real_img
+                    _srch_url = _real_img(_srch_url)
+                except Exception:
+                    pass
+            _sq = urllib.parse.quote(_srch_url, safe='')
+            gl  = f"https://lens.google.com/uploadbyurl?url={_sq}"
+            a2d = f"https://ascii2d.net/search/url/{_sq}"
             _il = (f'<a class="fi-inline" href="{eu}"'
                    f' onclick="openImg(\'{eu}\',{img_tab_idx});return false;"'
                    f' onmousedown="if(event.button===1){{event.preventDefault();openImgBg(\'{eu}\',{img_tab_idx});}}">'
                    f'{_e(res.image_name)}</a>')
-            snao = f"https://saucenao.com/search.php?url={urllib.parse.quote(res.image_url, safe='')}"
+            snao = f"https://saucenao.com/search.php?url={_sq}"
             _gl  = f'<a href="{_e(gl)}"  onclick="openUrl(\'{_e(gl)}\');return false;">[google]</a>'
             _a2d = f'<a href="{_e(a2d)}" onclick="openUrl(\'{_e(a2d)}\');return false;">[二次元]</a>'
             _snl = f'<a href="{_e(snao)}" onclick="openUrl(\'{_e(snao)}\');return false;">[NAO]</a>'
