@@ -6718,6 +6718,16 @@ class AppSettingsDialog(QDialog):
         vdf.addRow("最大サイズ:", _vmx_w)
         self._video_size_mode.currentIndexChanged.connect(
             lambda i: _vsz_w.setEnabled(i == 0))
+        self._video_pos_mode = _combo(
+            ["Windows に任せる", "画面の中央", "前回閉じた時の位置"],
+            tip="動画の窓を開く位置\n"
+                "Windows に任せる = 今までと同じ（開くたびに少しずつずれた所に出る）\n"
+                "画面の中央 = 今の 2BP の窓がある画面の真ん中に出す\n"
+                "前回閉じた時の位置 = 最後に閉じた時の所に出す\n"
+                "どれでも、元の動画のサイズに合わせて大きくする時は、窓の真ん中を動かさずに広げます")
+        vdf.addRow("開く位置:", self._video_pos_mode)
+        self._video_drag_move = QCheckBox("映像を左ドラッグして窓を動かす")
+        vdf.addRow(self._video_drag_move)
         self._video_close_middle = QCheckBox("映像をホイールクリックすると閉じる")
         self._video_close_esc = QCheckBox("Esc キーで閉じる")
         vdf.addRow(self._video_close_middle)
@@ -7890,6 +7900,9 @@ class AppSettingsDialog(QDialog):
         self._video_w.parentWidget().setEnabled(self._video_size_mode.currentIndex() == 0)
         self._video_max_w.setValue(int(getattr(s, "video_window_max_w", 0) or 0))
         self._video_max_h.setValue(int(getattr(s, "video_window_max_h", 0) or 0))
+        _vp = int(getattr(s, "video_window_pos_mode", 0) or 0)
+        self._video_pos_mode.setCurrentIndex(_vp if 0 <= _vp <= 2 else 0)
+        self._video_drag_move.setChecked(bool(getattr(s, "video_drag_move", True)))
         self._video_close_middle.setChecked(bool(getattr(s, "video_close_middle", True)))
         self._video_close_esc.setChecked(bool(getattr(s, "video_close_esc", True)))
         self._recent_closed_max.setValue(getattr(s, "recent_closed_max", 30))
@@ -8137,6 +8150,8 @@ class AppSettingsDialog(QDialog):
         s.video_window_h          = self._video_h.value()
         s.video_window_max_w      = self._video_max_w.value()
         s.video_window_max_h      = self._video_max_h.value()
+        s.video_window_pos_mode   = self._video_pos_mode.currentIndex()
+        s.video_drag_move         = self._video_drag_move.isChecked()
         s.video_close_middle      = self._video_close_middle.isChecked()
         s.video_close_esc         = self._video_close_esc.isChecked()
         s.recent_closed_max       = self._recent_closed_max.value()

@@ -954,6 +954,11 @@ class AppSettings:
         self.video_window_last_h: int      = 460
         self.video_close_middle: bool      = True    # 映像をホイールクリックで動画の窓を閉じる
         self.video_close_esc: bool         = True    # Esc キーで動画の窓を閉じる
+        # 動画の窓を開く位置: 0=Windows に任せる / 1=画面の中央 / 2=前回閉じた時の位置（中心で覚える）
+        self.video_window_pos_mode: int    = 0
+        self.video_window_last_cx: int     = -1      # 前回閉じた時の窓の中心（pos_mode=2 の時だけ覚える）
+        self.video_window_last_cy: int     = -1
+        self.video_drag_move: bool         = True    # 映像を左ドラッグして動画の窓を動かす
         self.ul_video_thumb: bool          = False   # あぷの動画（mp4）のサムネを1コマ目から作る（見えた物だけ・20MBまで。既定は切）
         # AI要約（Gemini。futaba2b_ai）。既定は使わない。API キーは設定ファイルではなく
         # data/ai_key.json に暗号化して置く
@@ -1527,6 +1532,8 @@ class AppSettings:
                 ("video_window_max_w", 0), ("video_window_max_h", 0),
                 ("video_window_last_w", 720), ("video_window_last_h", 460),
                 ("video_close_middle", True), ("video_close_esc", True),
+                ("video_window_pos_mode", 0), ("video_window_last_cx", -1),
+                ("video_window_last_cy", -1), ("video_drag_move", True),
                 ("ai_summary_enabled", False), ("ai_gemini_model", "gemini-flash-lite-latest"),
                 ("ai_summary_length", 1),
                 ("update_skip_css", True), ("update_skip_theme", True),
@@ -1844,6 +1851,7 @@ class AppSettings:
             "video_window_size_mode", "video_window_w", "video_window_h",
             "video_window_max_w", "video_window_max_h", "video_window_last_w", "video_window_last_h",
             "video_close_middle", "video_close_esc",
+            "video_window_pos_mode", "video_window_last_cx", "video_window_last_cy", "video_drag_move",
             "ai_summary_enabled", "ai_gemini_model", "ai_summary_length", "ai_model_v", "update_skip_css",
             "update_skip_theme",
             "image_resize_use", "image_resize_size", "show_image_external",

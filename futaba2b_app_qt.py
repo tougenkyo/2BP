@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.626"
+APP_VER = "0.9.627"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7393,6 +7393,9 @@ class VideoPlayerWindow(QWidget):
         self._size_mode = int(_video_setting(settings, "video_window_size_mode", 0))
         self._size_done = False         # 元の動画のサイズに合わせ終えた
         self._mid_pressed = False       # ホイールボタンをこの窓の映像の上で押した
+        self._drag_from = None          # 映像を左ボタンで押した所（画面の座標）。ドラッグで窓を動かす
+        self._drag_win = None           # その時の窓の位置
+        self._dragging = False
         self.resize(*self._initial_size())
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._tmp_path: str | None = None
@@ -7860,10 +7863,71 @@ class VideoPlayerWindow(QWidget):
         sc = min(1.0, mw / vw, max(1, mh - chrome) / vh)
         w = max(320, round(vw * sc))
         h = max(240, round(vh * sc)) + chrome
-        self.resize(w, h)
-        self._keep_on_screen()
+        self._resize_keep_center(w, h)
         print(f"[VID] 窓を元の動画のサイズに合わせた: 動画 {vw}×{vh} → 窓の中 {self.width()}×{self.height()}"
               + ("（最大に合わせて縮めた）" if sc < 1.0 else ""), flush=True)
+
+    # ── 窓の位置（設定「開く位置」）──────────────────────────────────────
+    @staticmethod
+    def _screen_rect_at(cx: int, cy: int, fallback=None):
+        from PySide6.QtCore import QPoint
+        scr = QGuiApplication.screenAt(QPoint(int(cx), int(cy))) or fallback \
+            or QGuiApplication.primaryScreen()
+        return scr.availableGeometry()
+
+    def _place_frame(self, cx: int, cy: int, w: int, h: int):
+        """窓の中を w×h にして、枠を含めた窓の真ん中を (cx, cy) に置く（画面からははみ出さない）"""
+        try:
+            # 下の操作バーより細くはできないので、実際になる大きさで真ん中を合わせる
+            ms = self.minimumSize()
+            lay = self.layout()
+            if lay is not None:
+                ms = ms.expandedTo(lay.minimumSize())
+            w, h = max(int(w), ms.width()), max(int(h), ms.height())
+            fx, fy = self._frame_extra()
+            fg, g = self.frameGeometry(), self.geometry()
+            if self.isVisible() and fg.height() > g.height():
+                ml, mt = g.x() - fg.x(), g.y() - fg.y()
+            else:
+                ml, mt = fx // 2, fy - fx // 2      # 表示前は見積もり（左の縁・タイトルバー）
+            fw, fh = w + fx, h + fy
+            av = self._screen_rect_at(cx, cy, self.screen())
+            x = min(max(cx - fw // 2, av.x()), max(av.x(), av.x() + av.width() - fw))
+            y = min(max(cy - fh // 2, av.y()), max(av.y(), av.y() + av.height() - fh))
+            self.setGeometry(x + ml, y + mt, w, h)
+        except RuntimeError:
+            pass
+
+    def _resize_keep_center(self, w: int, h: int):
+        """大きさを変える時は、左上でなく窓の真ん中を動かさない（右下へ寄っていかないように）"""
+        try:
+            c = self.frameGeometry().center()
+        except RuntimeError:
+            return
+        self._place_frame(c.x(), c.y(), w, h)
+
+    def _place_initial(self):
+        """開く前に、設定「開く位置」の所へ置く（0 = Windows に任せる時は何もしない）"""
+        from PySide6.QtCore import QPoint
+        mode = _video_setting(self._settings, "video_window_pos_mode", 0)
+        pt = None
+        if mode == 1:
+            ref = QApplication.activeWindow()
+            scr = ref.screen() if ref is not None else None
+            if scr is None:
+                from PySide6.QtGui import QCursor
+                scr = QGuiApplication.screenAt(QCursor.pos())
+            if scr is None:
+                scr = QGuiApplication.primaryScreen()
+            if scr is not None:
+                pt = scr.availableGeometry().center()
+        elif mode == 2:
+            cx = _video_setting(self._settings, "video_window_last_cx", -1)
+            cy = _video_setting(self._settings, "video_window_last_cy", -1)
+            if (cx, cy) != (-1, -1) and QGuiApplication.screenAt(QPoint(cx, cy)) is not None:
+                pt = QPoint(cx, cy)
+        if pt is not None:
+            self._place_frame(pt.x(), pt.y(), self.width(), self.height())
 
     def _keep_on_screen(self):
         """大きくした窓が画面からはみ出したら、収まる所へずらす"""
@@ -7903,9 +7967,54 @@ class VideoPlayerWindow(QWidget):
         QTimer.singleShot(0, self.close)
         return True
 
+    def _drag_event(self, t, ev) -> bool:
+        """映像を左ドラッグして窓を動かす。使った時は True"""
+        L = Qt.MouseButton.LeftButton
+        if t == QEvent.Type.MouseButtonPress and ev.button() == L:
+            if (self.isFullScreen()
+                    or not _video_setting(self._settings, "video_drag_move", True)):
+                return False
+            self._drag_from = ev.globalPosition().toPoint()
+            self._drag_win = self.pos()
+            self._dragging = False
+            return True
+        if t == QEvent.Type.MouseMove and self._drag_from is not None:
+            if not (ev.buttons() & L):
+                self._drag_from = None
+                self._dragging = False
+                return False
+            d = ev.globalPosition().toPoint() - self._drag_from
+            if not self._dragging:
+                if d.manhattanLength() < QApplication.startDragDistance():
+                    return True
+                self._dragging = True
+                # ここまで動いた分を先に合わせてから（つかんだ所がマウスからずれないように）、
+                # Windows に動かしてもらう（画面の端へ寄せる等も効く）。できない時は自分で動かす
+                self.move(self._drag_win + d)
+                wh = self.windowHandle()
+                try:
+                    ok = wh is not None and wh.startSystemMove()
+                except (AttributeError, RuntimeError):
+                    ok = False
+                if ok:
+                    self._drag_from = None
+                    self._dragging = False
+                    return True
+            self.move(self._drag_win + d)
+            return True
+        if t == QEvent.Type.MouseButtonRelease and ev.button() == L \
+                and self._drag_from is not None:
+            self._drag_from = None
+            self._dragging = False
+            return True
+        return False
+
     def eventFilter(self, obj, ev):
         try:
             t = ev.type()
+            if t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+                     QEvent.Type.MouseButtonRelease) and self._drag_event(t, ev):
+                return True
             if (t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
                     and ev.button() == Qt.MouseButton.MiddleButton
                     and _video_setting(self._settings, "video_close_middle", True)):
@@ -8043,6 +8152,20 @@ class VideoPlayerWindow(QWidget):
                     self._settings.save()
             except Exception:
                 pass
+        # 「前回閉じた時の位置」で開く設定なら、今の窓の真ん中を覚える
+        if _video_setting(self._settings, "video_window_pos_mode", 0) == 2 and self._settings is not None:
+            try:
+                if self.isMaximized() or self.isFullScreen():
+                    c = self.normalGeometry().center()
+                else:
+                    c = self.frameGeometry().center()
+                if (self._settings.video_window_last_cx, self._settings.video_window_last_cy) \
+                        != (c.x(), c.y()):
+                    self._settings.video_window_last_cx = c.x()
+                    self._settings.video_window_last_cy = c.y()
+                    self._settings.save()
+            except Exception:
+                pass
         if hasattr(self, '_player'):
             try:
                 # ロード中クローズでもクラッシュしない破棄順序（0xC0000005対策）
@@ -8073,6 +8196,10 @@ def _show_video_window(url: str, fetcher, settings=None) -> None:
         except ValueError:
             pass
     win.destroyed.connect(_forget)
+    try:
+        win._place_initial()
+    except Exception as e:
+        print(f"[VID] 開く位置を決められなかった: {e}", flush=True)
     win.show()
 
 
