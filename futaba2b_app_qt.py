@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.628"
+APP_VER = "0.9.629"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -10494,7 +10494,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             ng_settings=self._settings,
             hidden_nos=_hidden_nos,
             id_counts=id_counts,
-            has_name_field=getattr(self._board, 'has_name_field', True),
+            has_name_field=self._has_name_field(thread),
             my_nos=self._get_my_nos(thread),
             id_warn_count=getattr(self._settings,'id_warn_count',5),
             del_nos=(_del_nos if _del_nos is not None
@@ -12238,6 +12238,16 @@ class ThreadView(_MouseGestureMixin, QWidget):
         frag = self._respool_prepare(id_counts, id_warn)
         return ''.join(frag(r) for r in res_list)
 
+    def _has_name_field(self, thread=None) -> bool:
+        """名前欄（無念 Name としあき）がある板か。img 等は無い。
+        読んだ htm を見て決まるのはスレの板（thread.board）なので、そちらも見る
+        （どちらかが「無い」なら無い）"""
+        for b in (getattr(thread or self._thread, "board", None),
+                  getattr(self, "_board", None)):
+            if b is not None and not getattr(b, "has_name_field", True):
+                return False
+        return True
+
     def _respool_prepare(self, id_counts=None, id_warn: int = 0):
         """_build_respool_html の下ごしらえ（キャッシュの確かめ）をして、
         レス1件の HTML を返す関数を返す（キャッシュがあればそれを使う）"""
@@ -12275,16 +12285,19 @@ class ThreadView(_MouseGestureMixin, QWidget):
             except Exception:
                 return None
 
+        _hn = self._has_name_field()
+
         def _frag(r):
             idc = id_counts.get(r.id_str, 0) if (id_counts and r.id_str) else 0
             sig = (idc, id_warn, r.sodane, r.is_new, r.is_deleted, r.expiry_str,
-                   r.no in _hidden, r.no in _del, _ng_reveal, _img_ng(r))
+                   r.no in _hidden, r.no in _del, _ng_reveal, _img_ng(r), _hn)
             ent = cache.get(r.no)
             if ent is not None and ent[0] == sig:
                 return ent[1]
             frag = render_res(r, r.is_op, [], id_counts=id_counts, id_warn_count=id_warn,
                               ng_filter=_ng, ng_settings=self._settings,
-                              hidden_nos=_hidden, del_nos=_del, ng_reveal=_ng_reveal)
+                              hidden_nos=_hidden, del_nos=_del, ng_reveal=_ng_reveal,
+                              has_name_field=_hn)
             cache[r.no] = (sig, frag)
             return frag
         return _frag
@@ -14214,10 +14227,13 @@ class ThreadView(_MouseGestureMixin, QWidget):
             res = res_map.get(no)
             if res is None:
                 continue
+            # 板の名前欄の有無も渡す（渡さないと既定の「名前欄あり」で描かれ、
+            # 名前欄の無い img 等で削除されたレスにだけ「無念 Name としあき」が出る）
             html = render_res(res, False, [],
                               uploaders=_ul, ng_filter=_ng,
                               ng_settings=self._settings,
                               hidden_nos=_hidden_nos, del_nos=_del_nos,
+                              has_name_field=self._has_name_field(thread),
                               ng_reveal=_ng_reveal)
             html = html.strip()
             patches.append((no, html))
@@ -18470,7 +18486,7 @@ class AutoRefreshManager(QObject):
                 ng_filter=_ng,
                 ng_settings=self._settings,
                 id_counts=id_counts,
-                has_name_field=getattr(view._board, 'has_name_field', True),
+                has_name_field=view._has_name_field(thread),
                 my_nos=self._get_my_nos_for_view(view, thread),
                 id_warn_count=getattr(self._settings,'id_warn_count',5),
                 del_nos=_del_nos,
@@ -21821,6 +21837,7 @@ class ImageTabView(_MouseGestureMixin, QWidget):
             self._res_pool_thread = thread
             self._res_pool_parts = {}
         parts = []
+        _hn = getattr(getattr(thread, "board", None), "has_name_field", True)
         for r in lst[lo:hi]:
             if r.no == cur.no:
                 continue
@@ -21828,7 +21845,7 @@ class ImageTabView(_MouseGestureMixin, QWidget):
             h = self._res_pool_parts.get(k)
             if h is None:
                 h = re.sub(r'(<img\b[^>]*?)\bsrc=', r'\1data-src=',
-                           render_res(r, r.is_op, []))
+                           render_res(r, r.is_op, [], has_name_field=_hn))
                 self._res_pool_parts[k] = h
             parts.append(h)
         html = f'<div id="_respool" style="display:none">{"".join(parts)}</div>'
@@ -21880,7 +21897,9 @@ class ImageTabView(_MouseGestureMixin, QWidget):
         if res is None:
             return
         try:
-            res_html = render_res(res, res.is_op, [])
+            _brd_o = getattr(src, "_board", None) or getattr(thread, "board", None)
+            res_html = render_res(res, res.is_op, [],
+                                  has_name_field=getattr(_brd_o, "has_name_field", True))
             # 引用元を辿れるように、同じスレの他のレスも隠して入れておく
             _pool = self._res_pool_html(thread, res)
             _ucss_o = (_load_board_user_css(getattr(src, "_board", None), self._settings_ref)

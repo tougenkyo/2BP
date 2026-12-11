@@ -4554,10 +4554,12 @@ class MainWindow(QMainWindow):
         if not missing:
             return raw
         blocks = []
+        # 名前欄の無い板（img 等）は原本にも「無念 Name としあき」が無いので書かない
+        _hn = getattr(getattr(thread, "board", None), "has_name_field", True)
         for r in missing:
             if getattr(r, "is_op", False):
                 continue
-            blocks.append(self._res_to_raw_reply_html(r))
+            blocks.append(self._res_to_raw_reply_html(r, has_name_field=_hn))
         if not blocks:
             return raw
         inject = "".join(blocks)
@@ -4570,7 +4572,7 @@ class MainWindow(QMainWindow):
                 return raw[:pos] + inject + raw[pos:]
         return raw + inject
 
-    def _res_to_raw_reply_html(self, res) -> str:
+    def _res_to_raw_reply_html(self, res, has_name_field: bool = True) -> str:
         """ResData 1件を、ふたば生htm形式の返信ブロック(<table>...</table>)に変換する。"""
         import html as _hm
         no   = res.no
@@ -4617,11 +4619,12 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             _sod_n = 0
         _sod_txt = f"そうだねx{_sod_n}" if _sod_n > 0 else "+"
+        _name_part = (f'<span class="csb">{_hm.escape(res.csb or "無念")}</span>Name'
+                      f'<span class="cnm">{name}</span>') if has_name_field else ""
         return (
             f"<table border=0><tr><td class=rts>…</td><td class=rtd>"
             f'<span id="delcheck{no}" class="rsc">{rsc}</span>'
-            f'<span class="csb">無念</span>Name'
-            f'<span class="cnm">{name}</span>'
+            f'{_name_part}'
             f'<span class="cnw">{cnw}</span>'
             f'<span class="cno">No.{no}</span>'
             f'<a href="javascript:void(0);" onclick="sd({no});return(false);" '
