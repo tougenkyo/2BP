@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.629"
+APP_VER = "0.9.630"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -3677,6 +3677,8 @@ class _MouseGestureMixin:
         elif action == "reopen_tab":      _mw("_reopen_closed_tab")
         elif action == "prev_tab":        _mw("_prev_tab")
         elif action == "next_tab":        _mw("_next_tab")
+        elif action == "prev_board_tab":  _mw("_prev_board_tab")
+        elif action == "next_board_tab":  _mw("_next_board_tab")
         elif action == "refresh_current": _mw("_refresh_current")
         elif action == "refresh_board":   _mw("_refresh_board")
         elif action == "refresh_all_tabs": _pane("_gesture_refresh_all")
@@ -6480,6 +6482,15 @@ class BoardPane(QWidget):
         # これが無いと開いても古い数のまま残る（読み込み直す時は読み終わりで流す）
         if isinstance(w, ThreadView):
             QTimer.singleShot(0, w._flush_pending_sodane)
+            # 裏にいる間に自動更新で消える時間だけ変わった時（新着なし）も、
+            # 上の「N レス」の横の時刻を今の値にする。読み込み中・エラーの文は触らない
+            if (not getattr(w, "_pending_redraw", False) and w._thread is not None
+                    and " レス" in (w._lbl_count.text() or "")):
+                try:
+                    w._refresh_count_label(
+                        w._thread, sum(1 for r in w._thread.res_list[1:] if r.is_new))
+                except Exception:
+                    pass
         # カタログで新着が分かったのに、まだ読み込んでいないタブ（水色）を選んだら
         # 更新する（設定。既定OFF）。新着の無いタブ・読み込み済みのタブでは通信
         # しない。更新ボタンと同じ入口（1秒の連打よけ付き）を通し、自動更新の残り
@@ -8421,7 +8432,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         tb.setContentsMargins(0, 0, 0, 0)
         tb.setMaximumHeight(28)
         self._lbl_count = QLabel("0 レス")
-        self._lbl_count.setFixedWidth(220)
+        # 消える時間（「13:45頃消えます」）も並べるので、収まるだけ広がるようにする
+        self._lbl_count.setMinimumWidth(220)
         tb.addWidget(self._lbl_count)
         tb.addSeparator()
         # ── 表示モード: 一覧 / 画像 / 引用 ──
@@ -9870,6 +9882,23 @@ class ThreadView(_MouseGestureMixin, QWidget):
                     and not self._first_load_done
                     and not self._is_dead and not self._is_log)
 
+    def _reset_ar_countdown(self):
+        """自動更新に入っているこのスレの残り時間を、間隔いっぱいに戻す"""
+        th = getattr(self, "_thread", None)
+        url = (getattr(th, "url", "") or "") if th is not None else ""
+        if not url:
+            return
+        p = self.parent()
+        while p is not None and not hasattr(p, "_ar_mgr"):
+            p = p.parent()
+        mgr = getattr(p, "_ar_mgr", None) if p is not None else None
+        if mgr is None:
+            return
+        try:
+            mgr.reset_remain_by_url(url)
+        except Exception:
+            pass
+
     def reload_thread(self):
         # 保存ログのオフライン表示はネット更新しない
         if self._is_log:
@@ -9881,6 +9910,10 @@ class ThreadView(_MouseGestureMixin, QWidget):
             if not _is_full:
                 return
         if self._board and self._thread_no:
+            # 自動更新に入っていれば、残り時間を最初からにする（要望4029）。
+            # 更新ボタンだけでなく F5・タブのダブルクリック・タブ一覧の［更新］・
+            # ジェスチャー・末尾までのスクロール等、どこから読み直しても同じにする
+            self._reset_ar_countdown()
             # 差分更新が使える場合（同スレッド・既表示済み）はスクロール位置を保存不要
             # → _pending_scroll を設定しない（差分更新はDOMを書き換えるだけなのでスクロールが動かない）
             # 差分更新不可の場合のみ現在位置を保存して全体再描画後に復元する
@@ -10548,14 +10581,26 @@ class ThreadView(_MouseGestureMixin, QWidget):
         count_base = f"{len(thread.res_list) - 1} レス (+{new_count}新着)" if new_count else f"{len(thread.res_list) - 1} レス"
         is_expiring = thread.is_expiring
         is_pseudo = _is_pseudo_red_thread(thread, self._settings)
+        # スレが消える時間（要望4029）。下のステータスバー・スレの末尾と同じ値
+        # （自動更新の die を優先）。落ちたスレには出さない
+        _exp = ""
+        try:
+            if not self.is_dead_now(thread):
+                _exp = self._expiry_text(thread)
+        except Exception:
+            _exp = ""
+        from html import escape as _esc
+        _exp_html = (f' <span style="color:{"#cc0000" if is_expiring else "#e07080" if is_pseudo else "#888888"};">'
+                     f'{_esc(_exp)}</span>') if _exp else ""
         if is_expiring:
             self._lbl_count.setText(
-                f'{count_base} <span style="color:#cc0000;">(赤字)</span>')
+                f'{count_base} <span style="color:#cc0000;">(赤字)</span>{_exp_html}')
         elif is_pseudo:
             self._lbl_count.setText(
-                f'{count_base} <span style="color:#e07080;">(仮赤字)</span>')
+                f'{count_base} <span style="color:#e07080;">(仮赤字)</span>{_exp_html}')
         else:
-            self._lbl_count.setText(count_base)
+            self._lbl_count.setText(f'{count_base}{_exp_html}')
+        self._lbl_count.setToolTip(_exp)
 
     def _update_ui_after_show(self, thread, new_count: int, _is_error: bool, skip_mode_reload: bool = False):
         """_show_impl / _show_diff 共通のUI更新処理"""
@@ -11630,14 +11675,45 @@ class ThreadView(_MouseGestureMixin, QWidget):
         on_image = (req is not None and
                     req.mediaType() == QWebEngineContextMenuRequest.MediaType.MediaTypeImage)
         img_url = _anim_remote_url(req.mediaUrl().toString()) if (on_image and req) else ""
-        menu = self._build_thread_ctx_menu(res_no, on_image, img_url)
+        link_url = ""
+        try:
+            if req is not None and req.linkUrl().isValid():
+                link_url = req.linkUrl().toString()
+        except Exception:
+            link_url = ""
+        menu = self._build_thread_ctx_menu(res_no, on_image, img_url, link_url)
         menu.exec(self._view.mapToGlobal(pos))
 
+    @staticmethod
+    def _ctx_link_copy_text(link_url: str) -> str:
+        """右クリックしたリンクの、コピーする URL（http/https 以外は空＝出さない）。
+        ページ内の番号（#r…）・javascript:・mailto: は URL として渡す物ではないので除く。
+        あいもげの画像は 2BP の中の仮の住所なので、外で使える住所に直す"""
+        u = (link_url or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return ""
+        # ふたばの外部リンクの包み（…/bin/jump.php?本当のURL）は外す（開く時と同じ）
+        if "jump.php?" in u:
+            u = u.split("jump.php?", 1)[1]
+        try:
+            return aimg_copy_text(u)
+        except Exception:
+            return u
+
     def _build_thread_ctx_menu(self, res_no: int = 0, on_image: bool = False,
-                               img_url: str = ""):
+                               img_url: str = "", link_url: str = ""):
         """スレッド右クリックメニューを組み立てて返す（表示はしない）。"""
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
+        # リンク（本文の URL など）の上で押した時（要望4029）
+        _lk = self._ctx_link_copy_text(link_url)
+        if _lk:
+            act_lc = menu.addAction("URLをコピー")
+            act_lc.triggered.connect(
+                lambda _c=False, _u=_lk: QApplication.clipboard().setText(_u))
+            act_lo = menu.addAction("URLを外部ブラウザで開く")
+            act_lo.triggered.connect(lambda _c=False, _u=_lk: self._open_url_external(_u))
+            menu.addSeparator()
         if res_no > 0:
             act_qc = menu.addAction(f"No.{res_no} のコメントにレスする")
             act_qc.triggered.connect(lambda: self._quote_comment(res_no))
@@ -15836,6 +15912,16 @@ class CatalogView(_MouseGestureMixin, QWidget):
             self._pending_scroll = 0    # 別の板の位置に戻しても意味がない
             self._cat_head_sig = ""     # 板が変わったら読み込み直す（先頭から出す）
         self._board = board
+        # 手で読み直した時は、自動更新に入っているカタログの残り時間を最初からにする
+        # （自動更新からは reload() を通るので、ここは手で読んだ時と開いた時だけ）
+        try:
+            _p = self.parent()
+            while _p is not None and not hasattr(_p, "_ar_mgr"):
+                _p = _p.parent()
+            if _p is not None and getattr(board, "catalog_url", ""):
+                _p._ar_mgr.reset_remain_by_url(board.catalog_url)
+        except Exception:
+            pass
         self._restore_view_state()   # UI を復元 (シグナルブロック済み)
         # ビュー状態が未保存の板は、板別設定のカタログソートを初期値として適用
         if board.url not in self._settings.catalog_view_states:
@@ -18345,6 +18431,11 @@ class AutoRefreshManager(QObject):
         if th is None or not view.isVisible():
             return
         _safe_run_js(getattr(view, '_view', None), view._expiry_sync_js(th))
+        # 上の「N レス」の横の消える時間も追随させる
+        try:
+            view._refresh_count_label(th, sum(1 for r in th.res_list[1:] if r.is_new))
+        except Exception:
+            pass
 
     def _update_view(self, view, thread, scroll, bouyomi=False):
         if app_is_shutting_down():
@@ -18972,7 +19063,7 @@ class AutoRefreshDialog(QDialog):
 
         # 板設定「デフォルト更新間隔」枠と同じデザイン:
         #   各行 = 「ラベル: [チェック「有効」][スピン]」
-        #   チェックはスピンの左隣、100%〜5%は分・1%は秒、チェックOFFでスピン編集不可
+        #   チェックはスピンの左隣、100%〜25%は分・10%以下は秒、チェックOFFでスピン編集不可
         #   内部値は秒で保持（_collect_adaptive_intervals で変換）、表示/入力時のみ分↔秒変換
         from PySide6.QtWidgets import QFormLayout as _QFormLayout
         _rows_w = QWidget(); _rows_form = _QFormLayout(_rows_w)
@@ -18985,7 +19076,9 @@ class AutoRefreshDialog(QDialog):
             row_lay.setContentsMargins(0, 0, 0, 0)
             row_lay.setSpacing(6)
 
-            is_sec = (pct == 1)   # 1%行のみ秒、それ以外は分
+            # 10%以下の行は秒、それ以外は分（img は 1% まで行かずに落ちる事が多く、
+            # 10%・5% でも秒で刻みたい。要望4029）。中の値はもともと秒
+            is_sec = (pct <= 10)
 
             if pct == 100:
                 chk = None

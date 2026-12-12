@@ -7368,6 +7368,8 @@ class AppSettingsDialog(QDialog):
             ("reopen_tab",      "閉じたタブを開き直す",             "Ctrl+Shift+T"),
             ("prev_tab",        "左のタブへ移動",                   "Ctrl+PgUp"),
             ("next_tab",        "右のタブへ移動",                   "Ctrl+PgDown"),
+            ("prev_board_tab",  "左の板タブへ移動",                 ""),
+            ("next_board_tab",  "右の板タブへ移動",                 ""),
             ("find_in_view",    "ページ内検索",                     "Ctrl+F"),
             ("extract_focus",   "抽出フィールドにフォーカス",       "Ctrl+Shift+F"),
             ("open_log",        "ログを開く",                       "Ctrl+Shift+O"),
@@ -9008,8 +9010,9 @@ class BoardSettingsDialog(QDialog):
             if i > 0:
                 chk = QCheckBox("有効"); self._ar_def_thread_chks.append(chk)
                 row.addWidget(chk)
-            # 1%行(i=5)は秒単位、それ以外は分単位
-            if i == 5:
+            # 10%以下の行(i=3..5)は秒単位、それ以外は分単位
+            # （img は 1% まで行かずに落ちる事が多いので、10%・5% も秒で刻めるように。要望4029）
+            if i >= 3:
                 sp = _spin(1, 99999, " 秒", width=90)
             else:
                 sp = _spin(1, 9999, " 分", width=90)
@@ -9120,8 +9123,8 @@ class BoardSettingsDialog(QDialog):
         _t_defaults = [3600, 1800, 600, 120, 60, 30]
         for i, sp in enumerate(self._ar_def_thread_spins):
             sec = t_ivals[i] if i < len(t_ivals) else _t_defaults[i]
-            # 1%行(i=5)は秒表示、それ以外は分表示
-            sp.setValue(sec if i == 5 else max(1, sec // 60))
+            # 10%以下の行(i=3..5)は秒表示、それ以外は分表示
+            sp.setValue(sec if i >= 3 else max(1, sec // 60))
         for i, chk in enumerate(self._ar_def_thread_chks):
             chk.setChecked(t_chks[i] if i < len(t_chks) else False)
         c_ivals = bs.ar_default_catalog_intervals or [3600]
@@ -9162,7 +9165,7 @@ class BoardSettingsDialog(QDialog):
         # 自動更新
         bs.ar_use_default_thread       = self._ar_use_default_thread.isChecked()
         bs.ar_use_default_catalog      = self._ar_use_default_catalog.isChecked()
-        bs.ar_default_thread_intervals = [sp.value() if i == 5 else sp.value() * 60
+        bs.ar_default_thread_intervals = [sp.value() if i >= 3 else sp.value() * 60
                                               for i, sp in enumerate(self._ar_def_thread_spins)]
         bs.ar_default_thread_checks    = [chk.isChecked() for chk in self._ar_def_thread_chks]
         bs.ar_default_catalog_intervals = [self._ar_def_catalog_spin.value() * 60]

@@ -670,6 +670,8 @@ class MainWindow(QMainWindow):
             "reopen_tab":       "Ctrl+Shift+T",
             "prev_tab":         "Ctrl+PgUp",
             "next_tab":         "Ctrl+PgDown",
+            "prev_board_tab":   "",
+            "next_board_tab":   "",
             "find_in_view":     "Ctrl+F",
             "extract_focus":    "Ctrl+Shift+F",
             "open_log":         "Ctrl+Shift+O",
@@ -723,6 +725,10 @@ class MainWindow(QMainWindow):
                              triggered=self._prev_tab, shortcut=_sc("prev_tab")))
         bm.addAction(QAction("右のタブへ移動(&N)", self,
                              triggered=self._next_tab, shortcut=_sc("next_tab")))
+        bm.addAction(QAction("左の板タブへ移動", self,
+                             triggered=self._prev_board_tab, shortcut=_sc("prev_board_tab")))
+        bm.addAction(QAction("右の板タブへ移動", self,
+                             triggered=self._next_board_tab, shortcut=_sc("next_board_tab")))
         bm.addSeparator()
         _find_hint = _sc("find_in_view").toString() or "Ctrl+F"
         bm.addAction(QAction(f"スレ内を検索(&F)\t{_find_hint}", self,
@@ -3522,6 +3528,33 @@ class MainWindow(QMainWindow):
 
     def _next_tab(self):
         self._step_tab(+1)
+
+    def _step_board_tab(self, delta: int):
+        """上の段の板タブを左右に移動する（要望4029）。端まで来たら反対の端へ回り込む。
+        隠してあるタブ（ようこそ・板が無い時の案内）は飛ばす"""
+        tabs = self._outer_tabs
+        n = tabs.count()
+        if n < 2:
+            return
+        cur = tabs.currentIndex()
+        i = cur
+        for _ in range(n):
+            i = (i + delta) % n
+            if i == cur:
+                return
+            try:
+                if not tabs.isTabVisible(i) or not tabs.isTabEnabled(i):
+                    continue
+            except Exception:
+                pass
+            tabs.setCurrentIndex(i)
+            return
+
+    def _prev_board_tab(self):
+        self._step_board_tab(-1)
+
+    def _next_board_tab(self):
+        self._step_board_tab(+1)
 
     # ── 右ボタン＋ホイールでタブ移動 ──────────────────────────────────────
     def eventFilter(self, obj, ev):

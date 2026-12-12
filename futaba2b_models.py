@@ -333,6 +333,8 @@ MOUSE_GESTURE_ACTIONS: list[tuple[str, str]] = [
     ("reopen_tab",      "閉じたタブを開き直す"),
     ("prev_tab",        "左のタブへ移動"),
     ("next_tab",        "右のタブへ移動"),
+    ("prev_board_tab",  "左の板タブへ移動"),
+    ("next_board_tab",  "右の板タブへ移動"),
     ("refresh_current", "このビューの更新"),
     ("refresh_board",   "この板の更新"),
     ("refresh_all_tabs", "この板の全タブを更新"),
