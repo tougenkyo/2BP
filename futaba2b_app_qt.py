@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.630"
+APP_VER = "0.9.631"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -9001,6 +9001,11 @@ class ThreadView(_MouseGestureMixin, QWidget):
 
     def _emit_status_info(self, thread, new_count: int = 0, log: str = ""):
         """ステータスバー用情報を計算して status_info シグナルで送出"""
+        # 更新・読み込みの後はここを通るので、少し待ってレスの点検をする
+        try:
+            self._schedule_res_check()
+        except Exception:
+            pass
         res_list  = thread.res_list
         res_total = len(res_list)
         # 非表示タブの自動更新は res_list を先行して増やすが、DOMへの新着追記は
@@ -9914,6 +9919,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
             # 更新ボタンだけでなく F5・タブのダブルクリック・タブ一覧の［更新］・
             # ジェスチャー・末尾までのスクロール等、どこから読み直しても同じにする
             self._reset_ar_countdown()
+            # 読み直した後の点検は、変わりが無くても1行まとめを書く
+            self._rc_force = True
             # 差分更新が使える場合（同スレッド・既表示済み）はスクロール位置を保存不要
             # → _pending_scroll を設定しない（差分更新はDOMを書き換えるだけなのでスクロールが動かない）
             # 差分更新不可の場合のみ現在位置を保存して全体再描画後に復元する
@@ -9954,6 +9961,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._prev_scroll_y   = scroll_y
         self._known_res_count = 0      # 差分追記でなくDOM全再描画を強制
         self._manual_reload   = True   # 手動更新扱い（実質「更新」の全再描画版）
+        self._rc_force        = True   # 再取得の後の点検は必ず1行まとめを書く
+        print(f"[点検] No.{self._thread_no} 再取得（G）")
         if not cur_mode:               # 通常モードは全再描画後に位置復元が必要
             self._pending_scroll = scroll_y
         # 画像/引用モードは open_mode 指定でそのモードのまま全再描画（スクロールは
@@ -12090,6 +12099,158 @@ class ThreadView(_MouseGestureMixin, QWidget):
             "})();")
         return True
 
+    # ── レスの点検（「更新で新しいレスが飛び、再取得しても出ない」の調べ用）──
+    # 更新・読み込みの後、手元のスレ（res_list）とページに出ているレスを比べて、
+    # 食い違い・見えないレスとその理由をログに [点検] で書く。返信モードだけ。
+    # 普段は変わった時だけ短く書き、手で更新・再取得した時は必ず1行まとめを書く。
+    _RC_DELAY_MS = 1500
+    _RC_LIST_MAX = 30
+    _RC_JS = (
+        "(function(){var b=document.body;if(!b)return '';"
+        "var dm=document.querySelector('[data-mode]');"
+        "var o={dm:dm?(dm.getAttribute('data-mode')||''):'',"
+        "sd:b.classList.contains('show-deleted')?1:0,nos:[],hid:[]};"
+        "var els=document.querySelectorAll('.res[id^=\"r\"]');"
+        "for(var i=0;i<els.length;i++){var e=els[i];"
+        "if(e.closest&&e.closest('#_respool,._rp,.pop-res'))continue;"
+        "var n=+e.id.slice(1);if(!n)continue;o.nos.push(n);"
+        "if(e.getClientRects().length===0||e.offsetHeight===0){"
+        "o.hid.push([n,String(e.className||''),e.getAttribute('data-ng-info')||'',"
+        "e.style.display||'']);}}"
+        "return JSON.stringify(o);})()")
+
+    def _schedule_res_check(self, force: bool = False):
+        """少し待ってから点検する（続けて呼ばれたら最後の1回だけ）"""
+        if force:
+            self._rc_force = True
+        t = getattr(self, "_rc_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(self._RC_DELAY_MS)
+            t.timeout.connect(self._run_res_check)
+            self._rc_timer = t
+        t.start()
+
+    def _run_res_check(self):
+        try:
+            if (not self._is_alive() or not self.isVisible()
+                    or not getattr(self, "_thread_page_live", False)
+                    or getattr(self, "_load_pending", False)
+                    or getattr(self, "_loaded_page_mode", "")):
+                return            # 見えていない・読み込み中・返信モード以外は見ない
+            th = getattr(self, "_thread", None)
+            if th is None or not th.res_list:
+                return
+            self._view.page().runJavaScript(
+                self._RC_JS, lambda r, _th=th: self._on_res_check(_th, r))
+        except (RuntimeError, AttributeError):
+            pass
+
+    def _on_res_check(self, th, raw):
+        import json as _json
+        try:
+            if not self._is_alive() or th is not getattr(self, "_thread", None) or not raw:
+                return
+            d = _json.loads(raw)
+        except Exception:
+            return
+        if d.get("dm") in ("image", "quote"):
+            return
+        try:
+            self._report_res_check(th, d)
+        except Exception as e:
+            print(f"[点検] 点検に失敗: {type(e).__name__}: {e}")
+
+    def _report_res_check(self, th, d: dict):
+        """点検の結果をまとめてログに書く（_on_res_check から。テストからも呼ぶ）"""
+        force = bool(getattr(self, "_rc_force", False))
+        self._rc_force = False
+        tno = getattr(th, "no", 0)
+        model = [r.no for r in th.res_list]
+        mset = set(model)
+        dom = [int(n) for n in d.get("nos", [])]
+        dset = set(dom)
+        sd = bool(d.get("sd"))
+        _L = self._RC_LIST_MAX
+
+        def _nos(ns):
+            ns = list(ns)
+            s = ", ".join(f"No.{n}" for n in ns[:_L])
+            return s + (f" …ほか{len(ns) - _L}件" if len(ns) > _L else "")
+
+        # 見えないレスを理由で分ける
+        cats = {"ng": [], "del": [], "ext": [], "other": []}
+        for n, cls, ng_info, disp in d.get("hid", []):
+            n = int(n)
+            c = f" {cls} "
+            if " _ext_hide " in c:
+                cats["ext"].append((n, ""))
+            elif " ng-hidden " in c or ng_info:
+                cats["ng"].append((n, ng_info or "NG"))
+            elif " deleted " in c and not sd:
+                cats["del"].append((n, ""))
+            else:
+                cats["other"].append((n, f"class={cls.strip()} style.display={disp or '-'}"))
+
+        # ★ 食い違い（普通は起きない物）
+        problems = []
+        nodom = [n for n in model if n not in dset]
+        if nodom:
+            problems.append(f"★ページに無いレス {len(nodom)}件: {_nos(nodom)}")
+        extra = [n for n in dom if n not in mset]
+        if extra:
+            problems.append(f"★手元のスレに無いのにページにあるレス {len(extra)}件: {_nos(extra)}")
+        _dm = [n for n in dom if n in mset]
+        _bad = [(a, b) for a, b in zip(_dm, _dm[1:]) if b < a]
+        if _bad:
+            problems.append("★ページの並びが逆になっている所 "
+                            f"{len(_bad)}か所: " + ", ".join(f"No.{a}→No.{b}" for a, b in _bad[:_L]))
+        # 通し番号（rsc）の飛び＝手元のスレにそもそも入っていないレス（ふたばだけ。
+        # あいもげは消されたレスが抜けるので飛ぶのが普通）
+        if not _aimg.is_aimg_board(getattr(th, "board", None) or self._board):
+            _idx = [r.res_idx for r in th.res_list[1:] if getattr(r, "res_idx", 0) > 0]
+            _gaps = [(a + 1, b - 1) for a, b in zip(_idx, _idx[1:]) if b > a + 1]
+            if _gaps:
+                problems.append("★手元のスレに無いレス（通し番号の飛び）: " + ", ".join(
+                    (f"{a}" if a == b else f"{a}〜{b}") for a, b in _gaps[:_L]))
+        if cats["other"]:
+            problems.append(f"★理由が分からず見えないレス {len(cats['other'])}件: " + ", ".join(
+                f"No.{n}（{why}）" for n, why in cats["other"][:_L]))
+
+        head = f"[点検] No.{tno}"
+        _sig = tuple(problems)
+        _changed = bool(problems) and _sig != getattr(self, "_rc_last_problems", None)
+        if _changed:
+            for p in problems:
+                print(f"{head} {p}")
+        self._rc_last_problems = _sig
+
+        # NG・削除・抽出で隠れているレスは、新しく隠れた分だけ書く（理由付き）
+        seen = getattr(self, "_rc_seen", None)
+        if seen is None or getattr(self, "_rc_seen_no", None) != tno:
+            seen = {"ng": set(), "del": set(), "ext": set()}
+            self._rc_seen, self._rc_seen_no = seen, tno
+        for key, label in (("ng", "NGで見えない"), ("del", "削除で見えない"),
+                           ("ext", "抽出で見えない")):
+            new = [(n, why) for n, why in cats[key] if n not in seen[key]]
+            seen[key] = {n for n, _ in cats[key]}
+            if not new:
+                continue
+            if key == "ng":
+                body = ", ".join(f"No.{n}（{why}）" for n, why in new[:_L])
+                if len(new) > _L:
+                    body += f" …ほか{len(new) - _L}件"
+            else:
+                body = _nos(n for n, _ in new)
+            print(f"{head} {label} {len(new)}件: {body}")
+
+        if force or _changed:
+            print(f"{head} 返信モード 手元{len(model)}件・ページ{len(dom)}件 / 見えない: "
+                  f"NG {len(cats['ng'])}・削除 {len(cats['del'])}"
+                  f"{'（削除:見る 中）' if sd else ''}・抽出 {len(cats['ext'])}・"
+                  f"不明 {len(cats['other'])}" + (" / 食い違いあり" if problems else " / 食い違いなし"))
+
     def _flush_pending_frags(self):
         """読み込み中に届いて貯めておいた新着フラグメントをDOMへ流し込む。
 
@@ -12122,6 +12283,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             return
         # スレッドページのDOMがロード完了 → モード切替をDOM入替で行える
         self._thread_page_live = True
+        self._schedule_res_check()   # 読み終えたページのレスを点検（ログの [点検]）
         # 読み込む HTML を作った後に支援バナーが届いていたら、ここで入れる
         _bj = self._aimg_banner_ensure_js() + self._ai_summary_js(ensure=True)
         if _bj:
