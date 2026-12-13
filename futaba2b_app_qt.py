@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.631"
+APP_VER = "0.9.632"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -7010,6 +7010,10 @@ class BoardPane(QWidget):
 
         一度に投げるとサーバへ同時接続が集中するので、少しずつずらして送る。"""
         _targets = [self._tabs.widget(i) for i in range(self._tabs.count())]
+        # 左右に分けて横に出しているカタログはタブに居ないので足す（漏れていた）
+        _sc = self.catalog_view() if self._split_cat is not None else None
+        if _sc is not None and _sc not in _targets:
+            _targets.insert(0, _sc)
         _delay = 0
         for _w in _targets:
             if isinstance(_w, ThreadView):

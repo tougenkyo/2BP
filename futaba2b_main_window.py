@@ -3857,7 +3857,9 @@ class MainWindow(QMainWindow):
                 if isinstance(w, ThreadView) and w._thread and w._thread.url == url:
                     w.reload_thread(); return
                 if isinstance(w, CatalogView) and pane._board and pane._board.url == url:
-                    w.reload(); return
+                    # 手で押した更新なので、F5 等と同じ load を通す（自動更新の残り時間も戻る。
+                    # reload は自動更新から呼ぶ方で、残り時間を戻さない）
+                    w.load(pane._board); return
 
     def _on_tab_pane_close(self, url: str):
         """タブペインの[×]ボタン"""
@@ -3964,7 +3966,11 @@ class MainWindow(QMainWindow):
     def _refresh_current(self):
         inner = self._active_inner()
         if not inner: return
-        w = inner.currentWidget()
+        # 左右に分けている時は最後に触った側（ツールバーの［更新］と同じ）。
+        # currentWidget はタブ側しか返さないので、カタログ側で F5 を押してもスレの方を
+        # 更新していた（カタログは更新されず、自動更新の残り時間も戻らない）
+        w = (inner.active_view() if hasattr(inner, "active_view")
+             else inner.currentWidget())
         if isinstance(w, ThreadView):       w.reload_thread()
         elif isinstance(w, CatalogView) and inner._board: w.load(inner._board)
         elif isinstance(w, BoardSearchView): w.reload()
