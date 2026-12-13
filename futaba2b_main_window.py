@@ -4121,8 +4121,13 @@ class MainWindow(QMainWindow):
             else:
                 # No.が取れなかった場合はカタログを更新して対応
                 print('[new_thread] 新スレNo.不明 → カタログ更新')
-                cur = inner.widget(0)
-                if hasattr(cur, 'reload'):
+                # 左右に分けている時はカタログはタブに居ないので catalog_view で探す。
+                # 手で立てた後の取り直しなので、自動更新の残り時間も戻す方を呼ぶ
+                cur = (inner.catalog_view() if hasattr(inner, 'catalog_view')
+                       else inner.widget(0))
+                if hasattr(cur, '_manual_reload'):
+                    cur._manual_reload()
+                elif hasattr(cur, 'reload'):
                     cur.reload()
 
         _dlg = PostDialog(board, self._fetcher, self._settings,

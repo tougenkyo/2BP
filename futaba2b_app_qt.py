@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.633"
+APP_VER = "0.9.634"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -9966,6 +9966,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._known_res_count = 0      # 差分追記でなくDOM全再描画を強制
         self._manual_reload   = True   # 手動更新扱い（実質「更新」の全再描画版）
         self._rc_force        = True   # 再取得の後の点検は必ず1行まとめを書く
+        self._reset_ar_countdown()     # 手で取り直したので自動更新の残り時間も戻す
         print(f"[点検] No.{self._thread_no} 再取得（G）")
         if not cur_mode:               # 通常モードは全再描画後に位置復元が必要
             self._pending_scroll = scroll_y
@@ -18248,12 +18249,15 @@ class AutoRefreshManager(QObject):
             _need_first = False
         if _need_first:
             self._fetching.discard(_url)
-            self._remain[idx] = min(entry.interval_sec, AR_FIRST_LOAD_RETRY_SEC)
             print(f'[AutoRefresh] まだ読めていない No.{entry.no} → 開いた時と同じ読み込みをやり直す')
             try:
                 _v0.reload_thread()
             except RuntimeError:
                 pass
+            # 短い間隔で取り直す。reload_thread は手で更新した時と同じく残り時間を
+            # 間隔いっぱいに戻すので、その後で詰める（先に詰めると戻されて長いままになる）
+            if 0 <= idx < len(self._remain) and self._entries[idx] is entry:
+                self._remain[idx] = min(entry.interval_sec, AR_FIRST_LOAD_RETRY_SEC)
             return
 
         def _fetch():
