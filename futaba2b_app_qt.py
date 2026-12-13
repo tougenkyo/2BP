@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.632"
+APP_VER = "0.9.633"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -15344,10 +15344,11 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._cat_ng_img_ready.connect(self._on_cat_ng_img_ready)
         self._catalog_del_result.connect(self._on_catalog_del_result)
         self._catalog_err_sig.connect(self._on_catalog_err)
+        # 末尾/先頭までのスクロールでの更新は手で更新した扱い（自動更新の残り時間も戻す）
         self._bridge.scroll_bottom_reached.connect(
-            lambda: QTimer.singleShot(1000, self.reload))
+            lambda: QTimer.singleShot(1000, self._manual_reload))
         self._bridge.scroll_top_reached.connect(
-            lambda: QTimer.singleShot(1000, self.reload))
+            lambda: QTimer.singleShot(1000, self._manual_reload))
         self._bridge.cat_hover_enter.connect(self._on_cat_hover_enter)
         self._bridge.cat_hover_leave.connect(self._on_cat_hover_leave)
         # 動く GIF の元の画像は手元の控え（data/img）から出す（再起動の後も取り直さない）
@@ -15392,6 +15393,28 @@ class CatalogView(_MouseGestureMixin, QWidget):
         _hov_lay.addWidget(self._hover_img_lbl)
         _hov_lay.addWidget(self._hover_txt_lbl)
         self._hover_img_popup.hide()
+
+    def _reset_ar_countdown(self):
+        """自動更新に入っているこのカタログの残り時間を最初からにする（手で更新した時）"""
+        board = self._board
+        if board is None or not getattr(board, "catalog_url", ""):
+            return
+        try:
+            _p = self.parent()
+            while _p is not None and not hasattr(_p, "_ar_mgr"):
+                _p = _p.parent()
+            if _p is not None:
+                _p._ar_mgr.reset_remain_by_url(board.catalog_url)
+        except Exception:
+            pass
+
+    def _manual_reload(self):
+        """手で更新した時の reload（末尾/先頭までのスクロールなど）。
+        reload() は自動更新からも呼ばれるので、残り時間はここで戻す。"""
+        if not self._board:
+            return
+        self._reset_ar_countdown()
+        self.reload()
 
     def reload(self):
         """現在の板・ソートで再読み込み（自動更新から呼ばれる）"""
@@ -16080,14 +16103,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._board = board
         # 手で読み直した時は、自動更新に入っているカタログの残り時間を最初からにする
         # （自動更新からは reload() を通るので、ここは手で読んだ時と開いた時だけ）
-        try:
-            _p = self.parent()
-            while _p is not None and not hasattr(_p, "_ar_mgr"):
-                _p = _p.parent()
-            if _p is not None and getattr(board, "catalog_url", ""):
-                _p._ar_mgr.reset_remain_by_url(board.catalog_url)
-        except Exception:
-            pass
+        self._reset_ar_countdown()
         self._restore_view_state()   # UI を復元 (シグナルブロック済み)
         # ビュー状態が未保存の板は、板別設定のカタログソートを初期値として適用
         if board.url not in self._settings.catalog_view_states:
