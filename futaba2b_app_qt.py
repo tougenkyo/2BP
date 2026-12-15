@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.634"
+APP_VER = "0.9.635"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -3812,15 +3812,23 @@ def request_subdir_check(paths, notify) -> None:
 
 def _subdir_worker(paths) -> None:
     for p in paths:
-        has = _has_subdir(p)
+        try:
+            has = _has_subdir(p)
+        except Exception as e:      # ここで止まると、残りのフォルダが二度と調べられなくなる
+            print(f"[保存先] サブフォルダを調べられません: {type(e).__name__}: {e}")
+            has = bool(_subdir_cache.get(p))
         with _subdir_lock:
             _subdir_cache[p] = has
             waiters = _subdir_waiters.pop(p, [])
         for fn in waiters:
             try:
                 fn(p, has)
-            except RuntimeError:
-                pass        # 待っていたタブがもう閉じられた
+            except (RuntimeError, TypeError):
+                # 待っていたタブがもう閉じられた。普通は RuntimeError だが、片付けの途中だと
+                # TypeError（only accepts 0 argument(s), 2 given!）になる事がある。
+                # 捕まえないとこのスレッドが終わり、残りのフォルダが「調べている最中」の
+                # まま残って、再起動するまで「▼」が古いままになる（サブ機で 12/12 に発生）
+                pass
 
 
 def _subdir_buttons_js(states: dict) -> str:
