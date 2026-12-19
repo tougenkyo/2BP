@@ -3677,7 +3677,21 @@ class MainWindow(QMainWindow):
         _v = getattr(view, "_view", None)
         if _v is None:
             return False
-        _safe_run_js(_v, f"window.scrollBy(0,{step});")
+        # ページには wheel が届かないので、末尾/先頭のスクロール更新の回数は
+        # ここから数えさせる（動かす前の位置で数える＝本物の wheel と同じ順）。
+        # ポップアップの上なら数えないよう、カーソルの下の要素も渡す
+        try:
+            _lp = _v.mapFromGlobal(_gp)
+            _z = float(_v.zoomFactor() or 1.0)
+            _x, _y = int(_lp.x() / _z), int(_lp.y() / _z)
+        except (AttributeError, RuntimeError, TypeError, ValueError, ZeroDivisionError):
+            _x = _y = -1
+        _safe_run_js(
+            _v,
+            "if(typeof window._sbWheel==='function'){"
+            f"window._sbWheel({-dy},"
+            f"({_x}>=0?document.elementFromPoint({_x},{_y}):null));}}"
+            f"window.scrollBy(0,{step});")
         return True
 
     def _ctx_block_armed(self) -> bool:

@@ -3208,21 +3208,23 @@ def _make_scroll_bottom_js(n: int = 5, top_n: int = 0) -> str:
         f'    TOPNEED=Math.max(0,parseInt(n)||0);topCount=0;'
         f'    var el=document.getElementById("_scroll_ind");if(el)el.style.opacity="0";'
         f'  }};'
-        f'  window.addEventListener("wheel",function(e){{'
+        # 数える所は window._sbWheel(下向きの量, カーソルの下の要素) にまとめる。
+        # 返信ウインドウが前面の時は、本体がホイールを横取りしてページを動かすので
+        # ページに wheel が届かない。その時は本体がこれを直接呼んで数えさせる
+        f'  window._sbWheel=function(dy,t){{'
         f'    if(cooling)return;'
         # 引用・ID・del のポップアップや抽出パネルの上のホイールは、その中を
         # 読むためのもの。ページが下端（上端）でも更新の回数に数えない
-        f'    var t=e.target;'
         f'    if(t&&t.closest&&t.closest("._rp,.id-popup,.extract-panel,#del-pop,.ctx-menu"))return;'
         f'    var fromBottom=document.documentElement.scrollHeight-window.scrollY-window.innerHeight;'
-        f'    if(NEED>0&&fromBottom<=THRESHOLD&&e.deltaY>0){{'
+        f'    if(NEED>0&&fromBottom<=THRESHOLD&&dy>0){{'
         f'      topCount=0;count++;'
         f'      if(count>=NEED){{'
         f'        count=0;cooling=true;_showInd(0,NEED,false);'
         f'        setTimeout(function(){{cooling=false;}},COOLDOWN);'
         f'        if(typeof _b==="function")_b("scrollBottom",[]);'
         f'      }}else{{_showInd(NEED-count,NEED,false);}}'
-        f'    }}else if(TOPNEED>0&&window.scrollY<=THRESHOLD&&e.deltaY<0){{'
+        f'    }}else if(TOPNEED>0&&window.scrollY<=THRESHOLD&&dy<0){{'
         f'      count=0;topCount++;'
         f'      if(topCount>=TOPNEED){{'
         f'        topCount=0;cooling=true;_showInd(0,TOPNEED,true);'
@@ -3230,7 +3232,8 @@ def _make_scroll_bottom_js(n: int = 5, top_n: int = 0) -> str:
         f'        if(typeof _b==="function")_b("scrollTop",[]);'
         f'      }}else{{_showInd(TOPNEED-topCount,TOPNEED,true);}}'
         f'    }}else{{if(count!==0||topCount!==0){{count=0;topCount=0;var el=document.getElementById("_scroll_ind");if(el)el.style.opacity="0";}}}}'
-        f'  }},{{passive:true}});'
+        f'  }};'
+        f'  window.addEventListener("wheel",function(e){{window._sbWheel(e.deltaY,e.target);}},{{passive:true}});'
         f'}})();'
     )
 
