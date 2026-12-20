@@ -1835,12 +1835,26 @@ class FutabaFetcher:
                 delno = str(new[0])
                 name = f"{info['prefix']}{delno}{p.suffix.lower()}"
         if not name:
-            _txt = re.sub(r"<[^>]+>", " ", html)
-            _txt = re.sub(r"\s+", " ", _txt).strip()[:200]
+            # ページの見出し（<title> と <h1> の「あぷ小＠ふたば」）や
+            # 「リロード」等のリンクは除いて、うｐろだが返した文だけを出す
+            _body = re.sub(r"(?is)<head\b.*?</head>|<title\b.*?</title>"
+                           r"|<h1\b.*?</h1>|<a\b.*?</a>|<script\b.*?</script>",
+                           " ", html)
+            _txt = re.sub(r"<[^>]+>", " ", _body)
+            _txt = re.sub(r"\s+", " ", _txt).strip()
+            _all = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+            print(f"[UP] 結果を確認できず {info['name']} {p.name} ({size:,}B) "
+                  f"応答: {_all[:500]}")
+            if "あぷできない" in _txt:
+                return {"ok": False,
+                        "message": (f"{info['name']}に断られました（「あぷできない」）。\n"
+                                    "ファイルの中身と拡張子が合っていない・"
+                                    "受け付けない種類などが考えられます。\n\n"
+                                    f"応答: {_txt[:200]}")}
             return {"ok": False,
                     "message": ("アップロード結果を確認できませんでした。\n"
                                 "うｐろだの一覧を直接ご確認ください。\n\n"
-                                f"応答: {_txt}")}
+                                f"応答: {(_txt or _all)[:200]}")}
         print(f"[UP] 完了 {info['name']} {name} ({size:,}B)")
         return {"ok": True, "message": f"{info['name']}にアップロードしました",
                 "name": name, "url": base + "src/" + name, "delno": delno,
@@ -3270,13 +3284,15 @@ class FutabaFetcher:
         self.drop_image_cache(url)
         return self.fetch_image_bytes(url, retry_404=True)
 
-    def fetch_image_bytes(self, url: str, retry_404: bool = False) -> Optional[bytes]:
+    def fetch_image_bytes(self, url: str, retry_404: bool = False,
+                          accept: Optional[str] = None) -> Optional[bytes]:
         """
         画像データを返す。
         1) メモリキャッシュ → 2) ディスクキャッシュ → 3) HTTP の順で探す。
         retry_404=True の場合、404/接続エラー時に間隔を空けて数回リトライする。
         スレ落ち直後の自動保存で、ふたば側のスレ削除処理中に src/ が一時的に
         404 を返すケース（少し待つと取得できる）を救済するため。
+        accept を渡すと、送る Accept をそれにする（URL から添付する時に使う）。
         """
         # メモリキャッシュ
         if url in self._img_cache:
@@ -3292,6 +3308,8 @@ class FutabaFetcher:
         # Sec-Fetch 無しの素のリクエストに 404 を返すことがある。
         # ブラウザが <img> を読む時と同じヘッダ構成にする。
         net_url, hdr = self._image_request(url)
+        if accept:
+            hdr["Accept"] = accept
         attempts = 3 if retry_404 else 1
         last_err = None
         for i in range(attempts):

@@ -3007,7 +3007,7 @@ document.addEventListener('keydown',function(e){{
             lines.append(("\n" if ok_list else "") + f"失敗: {len(ng_list)}件")
             for r in ng_list:
                 _n = os.path.basename(r.get("path", "")) or "?"
-                _m = (r.get("message", "") or "").replace("\n", " ")[:70]
+                _m = (r.get("message", "") or "").replace("\n", " ")[:160]
                 lines.append(f"  {_n}: {_m}")
         if ok_list and not (getattr(self._settings, "uploader_delete_key", "") or "").strip():
             lines.append("\n※ 削除キーが未設定のため、上げたファイルは削除できません。\n"
@@ -3244,6 +3244,9 @@ document.addEventListener('keydown',function(e){{
         if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
             return "webp"
         if data[4:8] == b"ftyp":
+            # AVIF / HEIC も ftyp で始まる。mp4 と取り違えない
+            if data[8:12] in (b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"):
+                return "avif"
             return "mp4"
         return ""
 
@@ -3271,14 +3274,22 @@ document.addEventListener('keydown',function(e){{
             import tempfile as _tf
             path = err = ""
             try:
-                data = self._fetcher.fetch_image_bytes(url)
+                # 画像の配信元（Cloudflare 等）は、Accept に image/webp や
+                # image/avif があると、URL が .jpg でも中身を WebP 等に変えて返す。
+                # 名指しせずに取って、元の形式（.jpg なら JPEG）をもらう
+                data = self._fetcher.fetch_image_bytes(
+                    url, accept="image/*,video/*;q=0.9,*/*;q=0.8")
                 if not data:
                     err = "取ってこられませんでした（見つからない・取得できない）"
                 elif len(data) > self._URL_MAX_BYTES:
                     err = f"大きすぎます（{len(data) // (1024 * 1024)}MB）"
                 else:
-                    ext = self._ext_of_url(url) or self._ext_of_bytes(data)
-                    if not ext:
+                    # 拡張子は中身で決める（URL の末尾と中身が違う事がある。
+                    # 中身と合わない名前で送ると、うｐろだに断られる）
+                    ext = self._ext_of_bytes(data) or self._ext_of_url(url)
+                    if ext == "avif":
+                        err = "AVIF / HEIC の画像は添付できません"
+                    elif not ext:
                         err = "画像や動画ではないようです"
                     else:
                         tf = _tf.NamedTemporaryFile(prefix="bp2url_",
