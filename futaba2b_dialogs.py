@@ -3022,10 +3022,16 @@ document.addEventListener('keydown',function(e){{
             except Exception as e:
                 print(f"[UP] 添付の解除に失敗: {e}")
         _txt = "\n".join(lines) or "何も行われませんでした"
+        # うｐの途中で閉じられていた時は、メインの窓の上に知らせる
+        _closed = getattr(self, "_torn_down", False)
+        _pw = (self.parentWidget() or self) if _closed else self
         if ng_list:
-            QMessageBox.warning(self, "うｐろだ", _txt)
+            QMessageBox.warning(_pw, "うｐろだ", _txt)
         else:
-            QMessageBox.information(self, "うｐろだ", _txt)
+            QMessageBox.information(_pw, "うｐろだ", _txt)
+        # 閉じられていたら、履歴を残して知らせを閉じてから消す
+        # （知らせの表示中に消すと、親が先に消えてしまう）
+        self._dispose_when_idle()
 
     def _open_upload_history(self):
         """アップロード履歴を開く（そこから削除できる）"""
@@ -3305,6 +3311,15 @@ document.addEventListener('keydown',function(e){{
     def _on_url_attach_done(self, url: str, path: str, err: str):
         """URLから取ってきた結果（メインスレッド）"""
         self._url_inflight = False
+        if getattr(self, "_torn_down", False):
+            # 取り込みの途中で閉じられていた。取ってきた一時ファイルを消して窓も消す
+            if path:
+                try:
+                    import os as _os; _os.unlink(path)
+                except OSError:
+                    pass
+            self._dispose_when_idle()
+            return
         try:
             _btn = getattr(self, "_btn_post", None)
             if _btn is not None:
@@ -3914,6 +3929,7 @@ document.addEventListener('keydown',function(e){{
         else:
             print(f"[PostDialog] 投稿失敗: {msg}")
             self._show_post_error(msg)
+        self._dispose_when_idle()       # 送信中に閉じられていた時
 
     @staticmethod
     def _parse_post_error_popup_css(settings, board=None) -> dict:
@@ -3968,7 +3984,8 @@ document.addEventListener('keydown',function(e){{
         _BLINK_STYLE  = (_NORMAL_STYLE if notice else
                          _make_style(c["blink-background"], c["blink-border-color"], c["color"]))
 
-        dlg = QDialog((self.parentWidget() or self) if notice else self,
+        dlg = QDialog((self.parentWidget() or self)
+                      if (notice or not self.isVisible()) else self,
                       Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         dlg.setModal(False)
@@ -4163,7 +4180,44 @@ document.addEventListener('keydown',function(e){{
         else:
             self._settings.post_dialog_size = [self.width(), self.height()]
 
+    def done(self, r):
+        """投稿成功の accept()・Esc の reject() でも、×で閉じた時と同じ後片付けをする。
+        accept()/reject() では closeEvent が来ないので、今までは投稿して閉じるたびに
+        手書きのページ（QtWebEngineProcess を1つ抱える）・一時ファイルが残り、
+        閉じた窓そのものもメインの窓の子として残り続けていた（要望4038）。"""
+        super().done(r)
+        self._teardown()
+        self._dispose_when_idle()
+
     def closeEvent(self, event):
+        self._teardown()
+        super().closeEvent(event)
+        self._dispose_when_idle()
+
+    def _dispose_when_idle(self):
+        """閉じた窓を消す。送信・うｐ・URLからの取り込みの途中なら、その結果を
+        受け取ってから消す（投稿の控え・うｐの履歴と削除キーを落とさないため）。
+        結果を受け取る所（_on_result / _on_upload_done / _on_url_attach_done）が
+        終わりにもう一度呼ぶ。"""
+        try:
+            if self.isVisible():
+                return
+            if (getattr(self, "_post_inflight", False)
+                    or getattr(self, "_upload_inflight", False)
+                    or getattr(self, "_url_inflight", False)):
+                return
+            if getattr(self, "_disposed", False):
+                return
+            self._disposed = True
+            self._cleanup_tmp()         # 閉じた後に届いた URL の画像などの一時ファイル
+            self.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _teardown(self):
+        if getattr(self, "_torn_down", False):
+            return
+        self._torn_down = True
         # 手書きの保留中デバウンス保存を確定させる（settings.tegaki_state は
         # 変更のたびにブリッジが更新済み。ここではタイマーを止めて即書き出す）
         if getattr(self, "_tegaki_bridge", None) is not None:
@@ -4204,7 +4258,6 @@ document.addEventListener('keydown',function(e){{
         if hasattr(self, '_tegaki_profile') and self._tegaki_profile is not None:
             self._tegaki_profile.deleteLater()
             self._tegaki_profile = None
-        super().closeEvent(event)
 
 
 _REVERSE_NG_HELP_TEXT = (
