@@ -162,7 +162,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.639"
+APP_VER = "0.9.640"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -2158,11 +2158,13 @@ _UL_VTHUMB_JS = r"""(function(){
         });
     }
     scan(document);
-    if ('MutationObserver' in W) {
+    /* 読み込みの途中で入ると body がまだ無い。その時は文書全体を見張る（無いと例外になっていた） */
+    var mroot = document.body || document.documentElement;
+    if ('MutationObserver' in W && mroot) {
         W._ulvMo = new MutationObserver(function(muts) {
             muts.forEach(function(m) { m.addedNodes.forEach(function(n) { if (n.nodeType === 1) scan(n); }); });
         });
-        W._ulvMo.observe(document.body, {childList: true, subtree: true});
+        W._ulvMo.observe(mroot, {childList: true, subtree: true});
     }
 })();"""
 
@@ -15082,8 +15084,13 @@ class _ToolbarFit(QObject):
         self._pending = False
         for b in tb.findChildren(QToolButton):
             if b.objectName() == "qt_toolbar_ext_button":
+                # つながっている先が無いと PySide が「Failed to disconnect」の
+                # RuntimeWarning を毎回の起動でログに出すので、ここだけ黙らせる
+                import warnings as _w
                 try:
-                    b.clicked.disconnect()
+                    with _w.catch_warnings():
+                        _w.simplefilter("ignore", RuntimeWarning)
+                        b.clicked.disconnect()
                 except Exception:
                     pass
                 b.setFixedSize(0, 0)
@@ -18356,7 +18363,16 @@ class AutoRefreshManager(QObject):
                         if _add:
                             # data/logキャッシュにも反映（スレ落ち後再表示の末尾欠落防止）
                             self._fetcher.append_diff_to_cache(entry.url, _add)
+                            self._settings.thread_read_counts[entry.url] = len(th_cur.res_list)
+                            self._settings_dirty = True
                             print(f'[AutoRefresh] スレ落ち直前の新着 {len(_add)}件を取り込み No.{no}')
+                            # 開いているページにも流す。以前はモデルとキャッシュにだけ入れて
+                            # 画面へは流しておらず、最後のレスがページに無いままだった
+                            # （ログの [点検] が「ページに無いレス」と出していた）。
+                            # 下の赤帯・落ちの知らせより先に届くよう、ここで送る
+                            if view is not None:
+                                self._view_update.emit(view, th_cur, entry.scroll_to_new,
+                                                       getattr(entry, "bouyomi", False))
                     # 落ちを知らせる回の差分にも、最後のそうだね数が入っている。
                     # 取り込まずに抜けると、落ちる直前に付いた分がモデル・画面・
                     # 自動保存のログ（モデルの数を書き戻す）から抜ける
