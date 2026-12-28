@@ -77,6 +77,27 @@ def _open_url(url: str) -> None:
         pass
 
 
+def _open_page_url(url: str) -> None:
+    """ページの中のリンクから開く（ブリッジの openUrl）。
+    手元のファイル（保存したログに入れたうｐろだのファイルなど）は、開く代わりに
+    エクスプローラーでその場所を見せる。中身が何でも（exe なども）押しただけで
+    動いてしまわないように。ほかは _open_url と同じ。"""
+    if url and url.lower().startswith("file:"):
+        try:
+            import os as _os, sys as _sys, subprocess as _sp
+            from PySide6.QtCore import QUrl as _QUrl
+            p = _QUrl(url.replace("&amp;", "&")).toLocalFile()
+            if p and _os.path.isfile(p):
+                if _sys.platform == "win32":
+                    _sp.Popen(f'explorer /select,"{_os.path.normpath(p)}"')
+                    return
+                url = _QUrl.fromLocalFile(_os.path.dirname(p)).toString()
+        except Exception as e:
+            print(f"[URL] 手元のファイルの場所を開けませんでした: {e}")
+            return
+    _open_url(url)
+
+
 def _video_cache_valid(path) -> bool:
     """動画キャッシュファイルのヘッダを簡易検証する。
     途中で切れた破損ファイル（旧版の直接書き込みやクラッシュの残骸）を
@@ -162,7 +183,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.640"
+APP_VER = "0.9.641"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -8573,7 +8594,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
             self.open_image_tab_bg.emit(url, lst, i)
         self._bridge.img_open_requested.connect(_img_open)
         self._bridge.img_open_bg_requested.connect(_img_open_bg)
-        self._bridge.url_open_requested.connect(_open_url)
+        self._bridge.url_open_requested.connect(_open_page_url)
         self._bridge.futaba_thread_open_requested.connect(self.open_thread_url_requested.emit)
         self._bridge.ng_requested.connect(self._on_ng)
         self._bridge.ctx_res_requested.connect(self._on_ctx_res)
@@ -9566,6 +9587,25 @@ class ThreadView(_MouseGestureMixin, QWidget):
                     r.image_url = media_map[r.image_url]
                 if r.thumb_url and r.thumb_url in media_map:
                     r.thumb_url = media_map[r.thumb_url]
+        # 1.6) ログに入れたうｐろだのファイル（<a href="相対" class="ul-local">）を
+        #      手元の場所へ向ける（描く時に _comment_html がそのファイルのリンク・サムネにする）
+        if media_base_url:
+            import html as _hm, re as _re_ul
+            from urllib.parse import urljoin as _uj
+
+            def _ul_tag(m):
+                tag = m.group(0)
+                if "ul-local" not in tag:
+                    return tag
+                return _re_ul.sub(
+                    r'(\bhref=")([^"]*)(")',
+                    lambda h: (h.group(1) + _hm.escape(
+                        _uj(media_base_url, _hm.unescape(h.group(2)))) + h.group(3)),
+                    tag, count=1)
+            for r in thread.res_list:
+                ch = r.comment_html or ""
+                if "ul-local" in ch:
+                    r.comment_html = _re_ul.sub(r'<a\b[^>]*>', _ul_tag, ch)
         # 2) 画像取りこぼし補完（no_thumb保存: <a href=保存src><img src=保存src>）
         missing = [r for r in thread.res_list if not r.image_url]
         if not missing:
@@ -15351,7 +15391,7 @@ class CatalogView(_MouseGestureMixin, QWidget):
         self._board_info_ready.connect(self._emit_catalog_status)
         self._email_data_ready.connect(self._merge_email_data)
         self._catalog_json_ready.connect(self._merge_catalog_json)
-        self._bridge.url_open_requested.connect(_open_url)
+        self._bridge.url_open_requested.connect(_open_page_url)
         self._bridge.copy_to_clipboard_requested.connect(self._copy_to_clipboard)
         self._bridge.add_thread_ng_requested.connect(self._on_add_thread_ng)
         self._bridge.catalog_del_requested.connect(self._on_catalog_del)
@@ -17510,7 +17550,7 @@ class BoardSearchView(_MouseGestureMixin, QWidget):
         self._bridge.thread_bg_open_requested.connect(self.thread_open_bg.emit)
         self._bridge.thread_open_at_requested.connect(self.thread_open_at.emit)
         self._bridge.thread_bg_open_at_requested.connect(self.thread_open_at_bg.emit)
-        self._bridge.url_open_requested.connect(_open_url)
+        self._bridge.url_open_requested.connect(_open_page_url)
         self._bridge.copy_to_clipboard_requested.connect(
             lambda t: QGuiApplication.clipboard().setText(aimg_copy_text(t)))
         # 検索結果の右クリックから、スレを開かずにNG・削除依頼を出せるようにする

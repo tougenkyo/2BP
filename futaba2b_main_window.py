@@ -144,6 +144,11 @@ def _update_extract(src, prefix: str, base: Path, skip_css: bool,
     return written
 
 
+class _LogFile(str):
+    """ログに入れる、手元に置いたファイルの場所。
+    うｐろだの zip などは大きいことがあるので、bytes でなく場所で渡す。"""
+
+
 class _RegionSelectOverlay(QWidget):
     """スクリーンショットの範囲選択オーバーレイ。
     対象ビュー(tview)の上にWebビュー(web)と同じ領域で重ね、ドラッグで矩形選択する。
@@ -2813,6 +2818,8 @@ class MainWindow(QMainWindow):
 
                             def _do_save(_reason=reason, _thread=thread, _todo=todo,
                                          _skipped=skipped, _cur=_cur):
+                                import shutil as _shutil, tempfile as _tempfile
+                                _ul_dir = _tempfile.mkdtemp(prefix="2bp_ul_")
                                 try:
                                     _html = self._build_log_html(_cur, _thread)
                                     saved = []
@@ -2822,11 +2829,13 @@ class MainWindow(QMainWindow):
                                         if os.path.exists(path):
                                             _skipped.append(fname); continue
                                         if fmt == "html":
-                                            self._do_save_html(path, _html, _thread, show_progress=False)
+                                            self._do_save_html(path, _html, _thread, show_progress=False,
+                                                               ul_dir=_ul_dir)
                                         elif fmt == "mht":
                                             self._do_save_mht(path, _html, _thread, show_progress=False)
                                         else:
-                                            self._do_save_zip(path, _html, _thread, show_progress=False)
+                                            self._do_save_zip(path, _html, _thread, show_progress=False,
+                                                              ul_dir=_ul_dir)
                                         saved.append(fname)
                                     if saved:
                                         msg = f"{_reason}自動保存: {', '.join(saved)}"
@@ -2839,6 +2848,8 @@ class MainWindow(QMainWindow):
                                 except Exception as e:
                                     self._main_thread_call.emit(lambda _r=_reason, _e=e:
                                         self._st_log.setText(f"{_r}自動保存エラー: {_e}"))
+                                finally:
+                                    _shutil.rmtree(_ul_dir, ignore_errors=True)
 
                             import threading as _threading
                             _threading.Thread(target=_do_save, daemon=True).start()
@@ -4827,10 +4838,13 @@ class MainWindow(QMainWindow):
 
     def _build_local_html_raw(self, html: str, thread, folder_name: str,
                               no_thumb: bool = False,
-                              show_progress: bool = True):
+                              show_progress: bool = True,
+                              ul_dir: str = ""):
         """方式A: 原本htm内のメディア(本画像/動画 = /src/、サムネ = /thumb/)を
         ローカルにDLし、htm内のURL参照を相対パスに書き換えた
-        (html_local, media_files) を返す。NGは無視（原本どおり全て保存）。"""
+        (html_local, media_files) を返す。NGは無視（原本どおり全て保存）。
+        ul_dir を渡し「うｐろだも含める」が入なら、本文のうｐろだのファイルも
+        取って folder/uploader/ に入れる（その分の値は _LogFile＝手元の場所）。"""
         import re
         from urllib.parse import urljoin
         media_files: dict = {}
@@ -4863,9 +4877,8 @@ class MainWindow(QMainWindow):
             fn = absu.rsplit('/', 1)[-1].split('?')[0]
             thumb_set[rel] = (absu, fn)
         all_items = list(src_set.values()) + list(thumb_set.values())
-        if not all_items:
-            return html, media_files
-        media_data = self._download_media(all_items, show_progress=show_progress)
+        media_data = (self._download_media(all_items, show_progress=show_progress)
+                      if all_items else {})
         for rel, (absu, fn) in src_set.items():
             raw = media_data.get(absu)
             if not raw:
@@ -4880,7 +4893,262 @@ class MainWindow(QMainWindow):
             relpath = f"{folder_name}/thumb/{fn}"
             media_files[relpath] = raw
             html = html.replace(rel, relpath)
+        if ul_dir and getattr(self._settings, "log_save_uploader", True):
+            try:
+                html = self._localize_uploader_files(
+                    html, folder_name, media_files, ul_dir, show_progress)
+            except Exception as e:
+                print(f"[LOG] うｐろだのファイルの保存でエラー（飛ばします）: {e}")
         return html, media_files
+
+    # ── ログ保存: うｐろだのファイル ────────────────────────────────────────
+    # 本文の文字として書かれたうｐろだのファイル名（f391939.zip など）を拾い、
+    # ファイルを取ってログに入れ、名前をそのファイルへのリンクにする。
+    # 中身が何でも入れる（zip・動画・画像…）。うｐろだから消えていたら飛ばす。
+    _UL_NOTEXT_TAGS = ("script", "style", "title", "textarea")
+    _UL_TOKEN_RE = re.compile(r'(<!--.*?-->|<[^>]*>)', re.S)
+    _UL_TAG_RE   = re.compile(r'<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9]*)')
+
+    def _uploader_patterns(self):
+        """[(正規表現, うｐろだ, 取れるか)]。取れる＝URL の最後がファイル名そのもの
+        （中継のページや認証付きの所は、取ってもファイルにならない）"""
+        from futaba2b_html import _UL_FLAGS
+        out = []
+        for ul in getattr(self._settings, "uploader_links", None) or []:
+            try:
+                rx = re.compile(ul["pattern"], _UL_FLAGS)
+            except Exception:
+                continue
+            tpl = ul.get("url") or ""
+            out.append((rx, ul, tpl.endswith("/$MATCH") and tpl.count("$MATCH") == 1))
+        return out
+
+    @staticmethod
+    def _uploader_matches(text: str, pats) -> list:
+        """text 中のうｐろだの名前 [(開始, 終了, 名前, URL か None)]。
+        重なりは返信の画面（_apply_uploaders）と同じく先に始まる方。取れない所は URL None"""
+        ms = []
+        for rx, ul, ok in pats:
+            for m in rx.finditer(text):
+                ms.append((m.start(), m.end(), m.group(0), ul, ok))
+        ms.sort(key=lambda x: x[0])
+        out, pos = [], 0
+        for st, en, name, ul, ok in ms:
+            if st < pos:
+                continue
+            pos = en
+            out.append((st, en, name, ul["url"].replace("$MATCH", name) if ok else None))
+        return out
+
+    def _localize_uploader_files(self, html: str, folder_name: str,
+                                 media_files: dict, ul_dir: str,
+                                 show_progress: bool = True) -> str:
+        pats = self._uploader_patterns()
+        if not any(ok for _rx, _ul, ok in pats):
+            return html
+        toks = self._UL_TOKEN_RE.split(html)
+        # 1) 拾う（<a> の中の文字も拾う。アプリで描いた控えのログでは名前がリンクの中）
+        depth = {t: 0 for t in self._UL_NOTEXT_TAGS + ("a",)}
+        items, seen = [], set()
+        text_at = []          # (トークンの位置, <a> の中か)
+        for i, tok in enumerate(toks):
+            if not tok:
+                continue
+            if tok.startswith("<"):
+                m = self._UL_TAG_RE.match(tok)
+                if m and m.group(2).lower() in depth and not tok.endswith("/>"):
+                    name = m.group(2).lower()
+                    depth[name] = max(0, depth[name] + (-1 if m.group(1) else 1))
+                continue
+            if any(depth[t] for t in self._UL_NOTEXT_TAGS):
+                continue
+            ms = self._uploader_matches(tok, pats)
+            if not ms:
+                continue
+            text_at.append((i, depth["a"] > 0, ms))
+            for _st, _en, name, url in ms:
+                if url and url not in seen:
+                    seen.add(url); items.append((url, name))
+        if not items:
+            return html
+        # 2) 取る（消えていたら飛ばす）
+        got = self._fetch_uploader_files(items, ul_dir, show_progress=show_progress)
+        if not got:
+            return html
+        rel_of, used = {}, set()
+        for url, name in items:
+            if url not in got:
+                continue
+            fn = re.sub(r'[\\/:*?"<>|]', "_", name) or "file"
+            base, n = fn, 2
+            while fn.lower() in used:            # 別のうｐろだの同じ名前
+                fn = f"{n}_{base}"; n += 1
+            used.add(fn.lower())
+            rel = f"{folder_name}/uploader/{fn}"
+            rel_of[url] = rel
+            media_files[rel] = _LogFile(got[url])
+        # 3) 名前をリンクにする（もうリンクの中にある名前はそのまま）
+        for i, in_a, ms in text_at:
+            if in_a:
+                continue
+            tok, out, pos = toks[i], [], 0
+            for st, en, name, url in ms:
+                rel = rel_of.get(url) if url else None
+                if not rel:
+                    continue
+                out.append(tok[pos:st])
+                out.append(f'<a href="{rel}" class="ul-local">{name}</a>')
+                pos = en
+            if out:
+                out.append(tok[pos:])
+                toks[i] = "".join(out)
+        html = "".join(toks)
+        # 元からそのファイルの URL へのリンクだった所も手元へ。印が無ければ付ける
+        # （2BP で開き直した時に、相対のままのリンクにならないように）
+        def _a_tag(m):
+            tag = m.group(0)
+            for url, rel in rel_of.items():
+                if f'"{url}"' in tag:
+                    tag = tag.replace(f'"{url}"', f'"{rel}"')
+                    if "class=" not in tag:
+                        tag = tag[:-1].rstrip("/").rstrip() + ' class="ul-local">'
+                    break
+            return tag
+        html = re.sub(r'<a\b[^>]*>', _a_tag, html)
+        # アプリで描いた控えのログ: リンク・サムネの URL も手元へ
+        for url, rel in rel_of.items():
+            html = (html.replace(f'"{url}"', f'"{rel}"')
+                        .replace(f'"{url}#', f'"{rel}#')
+                        .replace(f"'{url}'", f"'{rel}'"))
+        return html
+
+    def _fetch_uploader_files(self, items: list, ul_dir: str,
+                              show_progress: bool = True) -> dict:
+        """[(url, 名前)] を ul_dir に取る。{url: 置いた場所}（取れた物だけ）。
+        大きいことがあるので、画像の控えには入れず少しずつファイルへ書く。
+        同じ ul_dir なら一度取った物・取れなかった物は取りに行かない
+        （自動保存で HTML と ZIP の両方を作る時に二度取らない）。"""
+        import concurrent.futures, time as _time
+        from threading import Lock
+        got, lock = {}, Lock()
+        done, canceled = [0], [False]
+        dlg = None
+        if show_progress:
+            from PySide6.QtWidgets import QProgressDialog
+            dlg = QProgressDialog("うｐろだのファイルを取っています...", "キャンセル",
+                                  0, len(items), self)
+            dlg.setWindowModality(Qt.WindowModality.WindowModal)
+            dlg.setMinimumDuration(300)
+            dlg.setValue(0)
+
+        def _one(item):
+            url, name = item
+            path = None
+            try:
+                path = self._fetch_uploader_file(url, ul_dir, canceled)
+            except Exception as e:
+                print(f"[LOG] うｐろだのファイルでエラー（飛ばします）: {url} {e}")
+            with lock:
+                if path:
+                    got[url] = path
+                done[0] += 1
+                if dlg is not None:
+                    self._main_thread_call.emit(lambda n=done[0], f=name:
+                        (dlg.setValue(n), dlg.setLabelText(f)))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(_one, it) for it in items]
+            while not all(f.done() for f in futs):
+                if dlg is not None:
+                    QApplication.processEvents()
+                    if dlg.wasCanceled():
+                        canceled[0] = True
+                _time.sleep(0.05)
+        if dlg is not None:
+            dlg.setValue(len(items))
+        if canceled[0]:
+            return {}
+        return got
+
+    def _fetch_uploader_file(self, url: str, ul_dir: str, canceled) -> str | None:
+        """1つ取って置いた場所を返す。消えていた・取れない時は None（飛ばす）。
+        うｐろだから取れなくても、2BP が控えている物（見た画像など）があればそれを使う。"""
+        import hashlib, shutil, time as _time
+        key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
+        dst = os.path.join(ul_dir, key)
+        none_mark = dst + ".none"
+        if os.path.exists(dst):
+            return dst
+        if os.path.exists(none_mark):
+            return None
+        f = self._fetcher
+        net_url, hdr = f._image_request(url)
+        # 中身はそのまま欲しい（画像の Accept だと .jpg に WebP が返る所がある）
+        hdr["Accept"] = "*/*"
+        part = dst + ".part"
+        why = ""
+        for attempt in range(2):
+            if canceled[0]:
+                return None
+            try:
+                with f.session.get(net_url, headers=hdr, timeout=f.timeout,
+                                   stream=True) as r:
+                    if r.status_code in (403, 404, 410):
+                        why = f"HTTP {r.status_code}"
+                        break
+                    r.raise_for_status()
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if ("text/html" in ctype and not url.lower().split("?")[0]
+                            .endswith((".htm", ".html"))):
+                        why = "ファイルの代わりにページが返った"
+                        break
+                    n = 0
+                    with open(part, "wb") as fp:
+                        for chunk in r.iter_content(256 * 1024):
+                            if canceled[0]:
+                                raise IOError("中止")
+                            if chunk:
+                                fp.write(chunk); n += len(chunk)
+                    if n == 0:
+                        why = "空"
+                        break
+                    if not f.content_length_ok(r.headers, n):
+                        raise IOError(f"途中までしか届きませんでした "
+                                      f"({n}/{r.headers.get('content-length')} バイト)")
+                os.replace(part, dst)
+                print(f"[LOG] うｐろだのファイルを保存 {url} {n // 1024}KB")
+                return dst
+            except Exception as e:
+                why = str(e)
+                if attempt == 0 and not canceled[0]:
+                    _time.sleep(2)
+                    continue
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        if canceled[0]:
+            return None
+        try:
+            data = f._img_cache.get(url)
+            if data:
+                with open(dst, "wb") as fp:
+                    fp.write(data)
+                return dst
+            cp = f._img_disk_path(url)
+            if cp.exists():
+                shutil.copyfile(str(cp), dst)
+                print(f"[LOG] うｐろだから取れず、控えを使いました {url}（{why}）")
+                return dst
+        except Exception:
+            pass
+        try:
+            open(none_mark, "w").close()
+        except OSError:
+            pass
+        print(f"[LOG] うｐろだのファイルを取れませんでした（飛ばします） {url}（{why}）")
+        return None
 
     def _absolutize_futaba_urls(self, html: str, base_url: str) -> str:
         """ローカル化後に残るルート相対(/...)・プロトコル相対(//...)のURLを
@@ -4938,133 +5206,6 @@ class MainWindow(QMainWindow):
             f'{body_content}\n'
             '</body>\n</html>\n'
         )
-
-    def _replace_thumb_urls_with_src(self, html: str, thread) -> str:
-        """「サムネイルを保存しない」用: HTML内のサムネイルURLを本画像URLに差し替える。
-        ・動画(.mp4/.webm等)のサムネは差し替えない（thumb/に保存して通常どおり参照）
-        ・差し替え後の<img>にサムネ寸法 width/height を付与し本画像の等倍表示を防ぐ"""
-        if not thread:
-            return html
-        import re as _re
-        _video = _re.compile(r'\.(mp4|webm|mov|avi|mkv)$', _re.IGNORECASE)
-        for res in thread.res_list:
-            tu, iu = res.thumb_url, res.image_url
-            if not tu or not iu or tu == iu:
-                continue
-            if _video.search(iu):
-                continue   # 動画サムネは保持
-            tw = getattr(res, "thumb_w", 0) or 0
-            th = getattr(res, "thumb_h", 0) or 0
-            if tw > 0 and th > 0:
-                # render_res 生成の <img src="..."> にサムネ寸法を注入
-                html = html.replace(
-                    f'<img src="{tu}"',
-                    f'<img src="{iu}" width="{tw}" height="{th}"')
-            else:
-                # 寸法不明（JSON diff API経由の新着レスは thumb_w/h を持たない）
-                # → max-width/height制限を注入して本画像の等倍表示を防ぐ
-                html = html.replace(
-                    f'<img src="{tu}"',
-                    f'<img src="{iu}" style="max-width:250px;max-height:250px;'
-                    f'width:auto;height:auto"')
-            html = html.replace(tu, iu)   # 残りの出現も差し替え（安全網）
-        return html
-
-    def _collect_media_urls(self, thread,
-                            images: bool = True,
-                            videos: bool = True,
-                            thumbnails: bool = True,
-                            src_only: bool = False,
-                            video_thumbs_only: bool = False) -> list[tuple[str,str]]:
-        """(url, filename) のリストを返す。NGワード・NG画像・手動非表示のレスは除外。
-        thumbnails=True かつ src_only=False → サムネイルのみ収集
-        thumbnails=False かつ src_only=True  → 本画像・動画のみ収集
-        thumbnails=True  かつ src_only=False → 両方（デフォルト動作）
-        """
-        import re
-        _video_ext = re.compile(r'\.(mp4|webm|mov|avi|mkv)$', re.IGNORECASE)
-        # NG除外対象: 手動非表示Noセット + NGワード/NG画像マッチレス
-        _ng = self._settings.ng_filter
-        _hidden = set()
-        if thread and thread.url:
-            _hidden = set(self._settings.ng_hidden_res_nos.get(thread.url, []))
-        seen, result = set(), []
-        for res in thread.res_list:
-            # NGワード・手動非表示・NG画像のレスは画像もサムネイルも保存しない
-            if res.no in _hidden:
-                continue
-            if _ng.is_ng(res):
-                continue
-            if res.image_url and _ng.is_ng_image(res):
-                continue
-            # サムネイル収集（src_only=Falseの時のみ）
-            if thumbnails and not src_only and res.thumb_url and res.thumb_url not in seen:
-                _is_vid_src = bool(res.image_url and
-                                   _video_ext.search(res.image_url.rsplit('/', 1)[-1]))
-                if (not video_thumbs_only) or _is_vid_src:
-                    seen.add(res.thumb_url)
-                    tfname = res.thumb_url.rsplit('/', 1)[-1]
-                    result.append((res.thumb_url, tfname))
-            # 本画像・動画収集（thumbnails=Falseまたはsrc_only=Trueの時のみ）
-            if (not thumbnails or src_only):
-                if not res.image_url or res.image_url in seen:
-                    continue
-                seen.add(res.image_url)
-                fname = res.image_url.rsplit('/', 1)[-1]
-                is_video = bool(_video_ext.search(fname))
-                if is_video and not videos:
-                    continue
-                if not is_video and not images:
-                    continue
-                result.append((res.image_url, fname))
-        return result
-
-    def _collect_uploader_urls(self, html: str) -> list[tuple[str, str]]:
-        """保存HTML内のうpろだ画像・動画URLを収集して返す（ul-thumb画像, ul-link動画）。
-        ng-hidden クラスを持つレス要素内のURLは除外する。
-        戻り値: [(url, filename), ...]
-        """
-        from bs4 import BeautifulSoup as _BS
-        import re
-        # ng-hidden レス内のURLを除外するため BeautifulSoup で解析
-        soup = _BS(html, "html.parser")
-        # ng-hidden クラスを持つ要素内の全URLをブラックリスト化
-        ng_urls: set[str] = set()
-        for el in soup.find_all(class_=["ng-hidden", "ng-mark"]):   # ng-mark＝NGと分かる1行で畳んだレス
-            for img in el.find_all("img", src=True):
-                ng_urls.add(img["src"])
-            for a in el.find_all("a", href=True):
-                ng_urls.add(a["href"])
-        seen, result = set(), []
-        # <img class="ul-thumb"> を収集
-        pattern = re.compile(
-            r'<img\b[^>]*\bclass=["\'][^"\']*ul-thumb[^"\']*["\'][^>]*\bsrc=["\']([^"\']+)["\']'
-            r'|<img\b[^>]*\bsrc=["\']([^"\']+)["\'][^>]*\bclass=["\'][^"\']*ul-thumb[^"\']*["\']',
-            re.IGNORECASE)
-        for m in pattern.finditer(html):
-            url = m.group(1) or m.group(2)
-            if not url or url in seen or url in ng_urls:
-                continue
-            if re.search(r'/[a-z]+/(src|thumb)/', url) and '/up/' not in url and '/up2/' not in url:
-                continue
-            seen.add(url)
-            fname = url.rsplit('/', 1)[-1].split('?')[0] or 'uploader_img'
-            result.append((url, fname))
-        # <a class="ul-link"> を収集
-        link_pat = re.compile(
-            r'<a\b[^>]*\bclass=["\'][^"\']*ul-link[^"\']*["\'][^>]*\bhref=["\']([^"\']+)["\']'
-            r'|<a\b[^>]*\bhref=["\']([^"\']+)["\'][^>]*\bclass=["\'][^"\']*ul-link[^"\']*["\']',
-            re.IGNORECASE)
-        for m in link_pat.finditer(html):
-            url = m.group(1) or m.group(2)
-            if not url or url in seen or url in ng_urls or url.startswith('#'):
-                continue
-            if re.search(r'/[a-z]+/(src|thumb)/', url) and '/up/' not in url and '/up2/' not in url:
-                continue
-            seen.add(url)
-            fname = url.rsplit('/', 1)[-1].split('?')[0] or 'uploader_file'
-            result.append((url, fname))
-        return result
 
     def _download_media(self, urls: list[tuple[str,str]],
                         parent=None,
@@ -5606,84 +5747,39 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "保存エラー", str(e))
 
-    def _build_local_html(self, html: str, thread, folder_name: str,
-                           show_progress: bool = True):
-        """HTML・ZIP共通: メディアをローカルに保存し、URL参照を相対パスに書き換えた
-        (html_local, media_files) を返す。"""
-        import re
-        save_img = getattr(self._settings, "log_save_images", True)
-        save_vid = getattr(self._settings, "log_save_videos", True)
-        save_ul  = getattr(self._settings, "log_save_uploader", True)
-        no_thumb = getattr(self._settings, "log_save_no_thumb", False)
-        media_files: dict = {}
-        if not thread:
-            return html, media_files
-        if no_thumb:
-            # 画像サムネは保存せずHTML内のURLを本画像URLに差し替える
-            # （以降の src_urls 置換でローカル src/ パスに書き換わる）
-            # 動画サムネのみ従来どおり thumb/ に保存してローカル参照
-            html = self._replace_thumb_urls_with_src(html, thread)
-            thumb_urls = self._collect_media_urls(thread, images=True, videos=False,
-                                                  thumbnails=True, src_only=False,
-                                                  video_thumbs_only=True)
-        else:
-            thumb_urls = self._collect_media_urls(thread, images=True, videos=False,
-                                                  thumbnails=True, src_only=False)
-        src_urls   = self._collect_media_urls(thread, images=save_img, videos=save_vid,
-                                              thumbnails=False, src_only=True)
-        ul_urls    = self._collect_uploader_urls(html) if save_ul else []
-        all_urls   = thumb_urls + src_urls + ul_urls
-        if not all_urls:
-            return html, media_files
-        media_data = self._download_media(all_urls, show_progress=show_progress)
-        for url, fname in thumb_urls:
-            raw = media_data.get(url)
-            if not raw: continue
-            rel = f"{folder_name}/thumb/{fname}"
-            media_files[rel] = raw
-            esc = re.escape(url)
-            html = re.sub(f'(src|href)="{esc}"',
-                          lambda m, r=rel: f'{m.group(1)}="{r}"', html)
-        for url, fname in src_urls:
-            raw = media_data.get(url)
-            if not raw: continue
-            rel = f"{folder_name}/src/{fname}"
-            media_files[rel] = raw
-            esc = re.escape(url)
-            html = re.sub(f'(src|href)="{esc}"',
-                          lambda m, r=rel: f'{m.group(1)}="{r}"', html)
-            html = html.replace(f"openImg('{url}'", f"openImg('{rel}'")
-            html = html.replace(f"openImgBg('{url}'", f"openImgBg('{rel}'")
-        for url, fname in ul_urls:
-            raw = media_data.get(url)
-            if not raw: continue
-            rel = f"{folder_name}/uploader/{fname}"
-            media_files[rel] = raw
-            esc = re.escape(url)
-            html = re.sub(f'(src|href)="{esc}"',
-                          lambda m, r=rel: f'{m.group(1)}="{r}"', html)
-            html = html.replace(f"openImg('{url}'", f"openImg('{rel}'")
-            html = html.replace(f"openImgBg('{url}'", f"openImgBg('{rel}'")
-        return html, media_files
-
-    def _do_save_html(self, path: str, html: str, thread=None, show_progress: bool = True):
-        """HTML保存(方式A)。原本htmのサムネ→folder/thumb/、本画像・動画→folder/src/。
-        「サムネ保存しない」時はサムネを本画像に差し替えてから保存する。"""
-        no_thumb = getattr(self._settings, "log_save_no_thumb", False)
-        if no_thumb:
-            html = self._replace_thumb_urls_with_src_raw(html)
-        folder_name = os.path.splitext(os.path.basename(path))[0]
-        html_local, media_files = self._build_local_html_raw(
-            html, thread, folder_name, no_thumb=no_thumb, show_progress=show_progress)
-        if thread:
-            html_local = self._absolutize_futaba_urls(html_local, thread.board.base_url)
-        for rel, raw in media_files.items():
-            dest = os.path.join(os.path.dirname(path), rel)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, 'wb') as f:
-                f.write(raw)
-        with open(path, 'w', encoding='utf-8') as f:
-            f.write(html_local)
+    def _do_save_html(self, path: str, html: str, thread=None, show_progress: bool = True,
+                      ul_dir: str = ""):
+        """HTML保存(方式A)。原本htmのサムネ→folder/thumb/、本画像・動画→folder/src/、
+        うｐろだのファイル→folder/uploader/。
+        「サムネ保存しない」時はサムネを本画像に差し替えてから保存する。
+        ul_dir: うｐろだのファイルを取って置く所（渡さなければ一時フォルダを作って消す）"""
+        import shutil, tempfile
+        own = not ul_dir
+        if own:
+            ul_dir = tempfile.mkdtemp(prefix="2bp_ul_")
+        try:
+            no_thumb = getattr(self._settings, "log_save_no_thumb", False)
+            if no_thumb:
+                html = self._replace_thumb_urls_with_src_raw(html)
+            folder_name = os.path.splitext(os.path.basename(path))[0]
+            html_local, media_files = self._build_local_html_raw(
+                html, thread, folder_name, no_thumb=no_thumb, show_progress=show_progress,
+                ul_dir=ul_dir)
+            if thread:
+                html_local = self._absolutize_futaba_urls(html_local, thread.board.base_url)
+            for rel, raw in media_files.items():
+                dest = os.path.join(os.path.dirname(path), rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if isinstance(raw, _LogFile):
+                    shutil.copyfile(raw, dest)
+                else:
+                    with open(dest, 'wb') as f:
+                        f.write(raw)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(html_local)
+        finally:
+            if own:
+                shutil.rmtree(ul_dir, ignore_errors=True)
 
     def _inject_log_fallback_js(self, html: str) -> str:
         """ログ保存用HTML: 外部ブラウザで画像を新タブで開くフォールバックJSを注入する。"""
@@ -5761,24 +5857,39 @@ class MainWindow(QMainWindow):
         with open(path, 'wb') as f:
             f.write("\r\n".join(lines).encode('ascii'))
 
-    def _do_save_zip(self, path: str, html: str, thread, show_progress: bool = True):
-        """ZIP保存(方式A)。index.htm + thumb/ src/ を格納。"""
-        import zipfile
-        no_thumb = getattr(self._settings, "log_save_no_thumb", False)
-        if no_thumb:
-            html = self._replace_thumb_urls_with_src_raw(html)
-        folder_name = os.path.splitext(os.path.basename(path))[0]
-        html_local, media_files = self._build_local_html_raw(
-            html, thread, folder_name, no_thumb=no_thumb, show_progress=show_progress)
-        if thread:
-            html_local = self._absolutize_futaba_urls(html_local, thread.board.base_url)
-        # zip内はindex.htm基準の相対参照にするため folder_name/ プレフィックスを除去
-        html_local = html_local.replace(f"{folder_name}/", "")
-        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("index.htm", html_local.encode('utf-8'))
-            for rel, raw in media_files.items():
-                arc = rel[len(folder_name) + 1:] if rel.startswith(folder_name + "/") else rel
-                zf.writestr(arc, raw)
+    def _do_save_zip(self, path: str, html: str, thread, show_progress: bool = True,
+                     ul_dir: str = ""):
+        """ZIP保存(方式A)。index.htm + thumb/ src/ uploader/ を格納。
+        ul_dir は _do_save_html と同じ。"""
+        import zipfile, shutil, tempfile
+        own = not ul_dir
+        if own:
+            ul_dir = tempfile.mkdtemp(prefix="2bp_ul_")
+        try:
+            no_thumb = getattr(self._settings, "log_save_no_thumb", False)
+            if no_thumb:
+                html = self._replace_thumb_urls_with_src_raw(html)
+            folder_name = os.path.splitext(os.path.basename(path))[0]
+            html_local, media_files = self._build_local_html_raw(
+                html, thread, folder_name, no_thumb=no_thumb, show_progress=show_progress,
+                ul_dir=ul_dir)
+            if thread:
+                html_local = self._absolutize_futaba_urls(html_local, thread.board.base_url)
+            # zip内はindex.htm基準の相対参照にするため folder_name/ プレフィックスを除去
+            html_local = html_local.replace(f"{folder_name}/", "")
+            with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("index.htm", html_local.encode('utf-8'))
+                for rel, raw in media_files.items():
+                    arc = rel[len(folder_name) + 1:] if rel.startswith(folder_name + "/") else rel
+                    if isinstance(raw, _LogFile):
+                        # うｐろだのファイルは大きいことがあり、zip・動画などは縮まないので
+                        # そのまま入れる（メモリにも読み込まない）
+                        zf.write(raw, arc, compress_type=zipfile.ZIP_STORED)
+                    else:
+                        zf.writestr(arc, raw)
+        finally:
+            if own:
+                shutil.rmtree(ul_dir, ignore_errors=True)
     # ── ログを開く ───────────────────────────────────────────────────────────
     def _open_log_file(self, path: str = ""):
         """MHT / ZIP / HTML ログファイルを開く。

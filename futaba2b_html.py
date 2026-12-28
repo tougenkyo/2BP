@@ -2304,6 +2304,18 @@ def _comment_html(raw_html: str, _uploaders: list = None,
                             parts.append(f'<span class="qt">{_e(line)}</span>')
             else:
                 parts.append(_e(child.get_text()))
+        elif tag == "a" and "ul-local" in (child.get("class") or []):
+            # 保存したログに入れたうｐろだのファイル。開いた時に手元の場所へ
+            # 向けてあれば（_remap_log_media）、それをうｐろだと同じ形で出す
+            # （画像はサムネ・動画は再生・ほかはリンク）。向いていなければ元のうｐろだへ
+            href = child.get("href") or ""
+            text = child.get_text()
+            if href.lower().startswith("file:"):
+                _ul = [{"name": "ログに保存したファイル", "pattern": re.escape(text), "url": href}]
+            else:
+                _ul = _uploaders
+            for chunk in _apply_uploaders(text, _ul, img_list=_img_list, res_no=_res_no):
+                parts.append(chunk if chunk.startswith("<") else _e(chunk))
         elif tag == "a":
             href = child.get("href") or ""
             # ふたばの外部リンクラッパー「bin/jump.php?実URL」を除去

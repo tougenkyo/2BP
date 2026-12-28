@@ -6991,6 +6991,10 @@ class AppSettingsDialog(QDialog):
         self._log_images = QCheckBox("画像を含める")
         self._log_videos = QCheckBox("動画を含める（mp4/webm）")
         self._log_uploader = QCheckBox("うｐろだも含める")
+        self._log_uploader.setToolTip(
+            "本文に書かれたうｐろだのファイル（f123456.zip・fu123456.jpg など）を取って、\n"
+            "HTML・ZIP のログの uploader フォルダに入れます（種類は問いません。MHT には入りません）。\n"
+            "うｐろだから消えていた物は飛ばします。")
         self._log_no_thumb = QCheckBox("サムネイルを保存しない（本画像URLに差し替え）")
         lf.addRow("", self._log_images); lf.addRow("", self._log_videos)
         lf.addRow("", self._log_uploader)
