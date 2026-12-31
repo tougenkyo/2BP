@@ -2043,12 +2043,16 @@ class NgFilter:
         # カタログのスレ画は本文と違ってディスクに落ちていないため、判定に
         # 必要なものだけ裏で取りに行く。取得口はアプリ側から差し込む。
         self._dhash_fetch_ok: set[str] = set()
+        # 開いているスレの画像（queue_dhash）。手元に無ければ「読めない」とは覚えず、次に回す
+        self._dhash_if_cached: set[str] = set()
         self.fetch_bytes = None         # 画像取得関数（FutabaFetcher.fetch_image_bytes）
         import threading as _threading
         self._dhash_lock    = _threading.Lock()
         self._dhash_worker  = None
         self._dhash_unsaved = 0
-        self.dhash_batch_done = None    # 裏の計算が一段落した時に呼ばれる
+        # 裏の計算が一段落した時に呼ばれる。引数は、新しく調べた画像のうち
+        # 「似ている画像」のNG・逆NGに当たった物の URL の集合（無ければ空）
+        self.dhash_batch_done = None
 
     def invalidate_cache(self) -> None:
         """ng_words/ng_images変更後にキャッシュをすべてクリアする"""
@@ -2792,6 +2796,39 @@ class NgFilter:
             self._start_dhash_worker()
         return None
 
+    def has_similar_ng(self) -> bool:
+        """有効な「似ている画像」のNG・逆NGが1件でもあるか"""
+        return any(e.get("method") == "similar" and e.get("enabled", True)
+                   and (e.get("dhash") or "").strip() and not self._is_expired(e)
+                   for e in list(self._settings.ng_images))
+
+    def queue_dhash(self, urls) -> None:
+        """まだ調べていない画像を裏で調べる（手元にある物だけ。取りには行かない）。
+
+        スレの画像は描いた後に届くので、描いた時には調べられない。手元に
+        あるかも裏で見る（画面の側でファイルを触ると止まる事があるため）。"""
+        if not self.has_similar_ng():
+            return
+        self._load_dhash_memo()
+        todo = {u for u in urls if u and u not in self._dhash_memo}
+        if not todo:
+            return
+        with self._dhash_lock:
+            todo -= self._dhash_pending
+            if todo:
+                self._dhash_if_cached |= todo
+                self._dhash_pending |= todo
+                self._start_dhash_worker()
+
+    def _similar_hits(self, vals: dict) -> set:
+        """{URL: ハッシュ} のうち「似ている画像」のNG・逆NGに当たる URL"""
+        ents = [((e.get("dhash") or "").strip().lower(), similar_threshold(e))
+                for e in list(self._settings.ng_images)
+                if e.get("method") == "similar" and e.get("enabled", True)
+                and (e.get("dhash") or "").strip() and not self._is_expired(e)]
+        return {u for u, v in vals.items()
+                if v and any(hamming_hex(v, d) <= t for d, t in ents)}
+
     def stop_dhash_worker(self) -> None:
         """積んである計算をやめる（終了時用）。
 
@@ -2800,6 +2837,7 @@ class NgFilter:
         with self._dhash_lock:
             self._dhash_pending.clear()
             self._dhash_fetch_ok.clear()
+            self._dhash_if_cached.clear()
 
     def _start_dhash_worker(self) -> None:
         """ハッシュ計算スレッドを起こす（呼び出し元は _dhash_lock 保持中）"""
@@ -2814,7 +2852,7 @@ class NgFilter:
     def _dhash_worker_run(self) -> None:
         """裏で dHash を計算し続け、積まれた分が尽きたら通知して終わる"""
         lock = self._dhash_lock
-        done = 0
+        done = {}           # 今回調べた {URL: ハッシュ}
         while True:
             with lock:
                 if not self._dhash_pending:
@@ -2823,7 +2861,11 @@ class NgFilter:
                 url = self._dhash_pending.pop()
                 _may_fetch = url in self._dhash_fetch_ok
                 self._dhash_fetch_ok.discard(url)
+                _if_cached = url in self._dhash_if_cached
+                self._dhash_if_cached.discard(url)
             path = self._get_cached_path(url)
+            if path is None and _if_cached and not _may_fetch:
+                continue            # まだ届いていない。届いた後にまた積まれる
             if path is None and _may_fetch and self.fetch_bytes is not None:
                 # カタログのスレ画など、ディスクに無いものだけ取りに行く。
                 # 取れたものはディスクキャッシュに入るので次回以降は通信しない。
@@ -2839,13 +2881,13 @@ class NgFilter:
             # ここで丸ごと捨てると保存済みの分まで作り直しになる。
             self._dhash_memo[url] = val
             self._dhash_unsaved += 1
-            done += 1
+            done[url] = val
         if done:
             self.save_dhash_memo()
             cb = self.dhash_batch_done
             if cb is not None:
                 try:
-                    cb()
+                    cb(self._similar_hits(done))
                 except Exception as e:
                     print(f"[類似画像] 再描画通知に失敗: {e}")
 

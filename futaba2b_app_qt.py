@@ -183,7 +183,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.641"
+APP_VER = "0.9.642"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -6513,6 +6513,9 @@ class BoardPane(QWidget):
         # これが無いと開いても古い数のまま残る（読み込み直す時は読み終わりで流す）
         if isinstance(w, ThreadView):
             QTimer.singleShot(0, w._flush_pending_sodane)
+            # 描いた後に届いた画像を「似ている画像」のNGで調べる（当たれば描き直される）
+            if self._main is not None and hasattr(self._main, "queue_thread_dhash"):
+                self._main.queue_thread_dhash(w)
             # 裏にいる間に自動更新で消える時間だけ変わった時（新着なし）も、
             # 上の「N レス」の横の時刻を今の値にする。読み込み中・エラーの文は触らない
             if (not getattr(w, "_pending_redraw", False) and w._thread is not None
