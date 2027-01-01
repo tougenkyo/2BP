@@ -2820,6 +2820,68 @@ class NgFilter:
                 self._dhash_pending |= todo
                 self._start_dhash_worker()
 
+    _NG_IMG_SKIP_EXT = (".mp4", ".webm", ".mov", ".avi", ".mkv")   # 先読みと同じ
+
+    def _hash_ng_images(self) -> tuple:
+        """画像の中身で照合する有効なNG・逆NG: (MD5の物, 似ている画像の物)"""
+        md5s, sims = [], []
+        for e in list(self._settings.ng_images):
+            if not e.get("enabled", True) or self._is_expired(e):
+                continue
+            m = e.get("method", "md5")
+            if m in ("md5", "file") and (e.get("md5") or "").strip():
+                md5s.append(e)
+            elif m == "similar" and (e.get("dhash") or "").strip():
+                sims.append(e)
+        return md5s, sims
+
+    def images_to_check(self, res_list, sure_only: bool = False) -> list:
+        """まだ中身を調べていない画像のうち、NG画像に当たりうる物の URL。
+
+        MD5のNGはファイルサイズを控えているので、サイズの違う画像は外せる。
+        sure_only=True なら、サイズがぴったり同じ物だけ（ほぼ当たりの物）。"""
+        md5s, sims = self._hash_ng_images()
+        if not md5s and not sims:
+            return []
+        if sims:
+            self._load_dhash_memo()
+        sizes = {e.get("size", 0) or 0 for e in md5s}
+        out = []
+        for r in res_list:
+            u = r.image_url
+            if (not u or r.is_deleted
+                    or u.lower().rsplit("?", 1)[0].endswith(self._NG_IMG_SKIP_EXT)):
+                continue
+            sz = r.file_size_bytes or 0
+            sure = sz > 0 and sz in sizes
+            maybe = sure or (not sure_only and (0 in sizes or (bool(sizes) and sz <= 0)))
+            if ((maybe and u not in self._file_md5_memo)
+                    or (sims and not sure_only and u not in self._dhash_memo)):
+                out.append(u)
+        return out
+
+    def check_saved_image(self, url: str) -> bool:
+        """控えに届いた画像の中身を調べて、NG・逆NGに当たれば True（裏のスレッドから呼ぶ）。
+
+        調べた結果は覚えるので、この後の描画では画面の側でファイルを読まない。"""
+        md5s, sims = self._hash_ng_images()
+        if ((not md5s and not sims)
+                or url.lower().rsplit("?", 1)[0].endswith(self._NG_IMG_SKIP_EXT)):
+            return False
+        hit = False
+        if md5s:
+            v = self._file_md5_for(url)
+            hit = bool(v) and any((e.get("md5") or "").strip().lower() == v for e in md5s)
+        if sims:
+            self._load_dhash_memo()
+            if url not in self._dhash_memo:
+                path = self._get_cached_path(url)
+                if path:
+                    self._dhash_memo[url] = compute_dhash_file(path)
+                    self._dhash_unsaved += 1
+            hit = bool(self._similar_hits({url: self._dhash_memo.get(url, "")})) or hit
+        return hit
+
     def _similar_hits(self, vals: dict) -> set:
         """{URL: ハッシュ} のうち「似ている画像」のNG・逆NGに当たる URL"""
         ents = [((e.get("dhash") or "").strip().lower(), similar_threshold(e))

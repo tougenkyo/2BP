@@ -183,7 +183,7 @@ def _play_ng_se() -> None:
     _th.Thread(target=_play, daemon=True).start()
 
 
-APP_VER = "0.9.642"
+APP_VER = "0.9.643"
 
 # ── アプリ終了中フラグ ───────────────────────────────────────────────────────
 # 終了処理(closeEvent)で立てる。自動更新など「バックグラウンドスレッド起点で
@@ -6456,6 +6456,7 @@ class BoardPane(QWidget):
             _cur_mode_r = _checked_r.property("mode") if _checked_r else ""
             if _cur_mode_r in ("image", "quote"):
                 w._pending_frags = []   # モード再描画は最新モデルから全生成するため不要
+                w._ng_img_nos = set()
                 w._set_view_mode(_cur_mode_r)
             else:
                 # 非表示中にたまった新着フラグメントがあり、ページがライブなら
@@ -6513,7 +6514,8 @@ class BoardPane(QWidget):
         # これが無いと開いても古い数のまま残る（読み込み直す時は読み終わりで流す）
         if isinstance(w, ThreadView):
             QTimer.singleShot(0, w._flush_pending_sodane)
-            # 描いた後に届いた画像を「似ている画像」のNGで調べる（当たれば描き直される）
+            QTimer.singleShot(0, w._flush_ng_images)   # 裏にいる間に当たったNG画像
+            # 描いた後に届いた画像を「似ている画像」のNGで調べる（当たればそのレスを書き換える）
             if self._main is not None and hasattr(self._main, "queue_thread_dhash"):
                 self._main.queue_thread_dhash(w)
             # 裏にいる間に自動更新で消える時間だけ変わった時（新着なし）も、
@@ -8367,6 +8369,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
     unread_state_changed  = Signal(bool)        # 未読（赤帯）有無通知
     thread_recovered      = Signal()            # エラー→正常更新で復旧（タブのエラー赤解除用）
     _ng_image_apply       = Signal(str, str)    # (img_url, hide_mode) NG画像即時反映
+    _ng_image_checked     = Signal(str, bool)      # (img_url, 当たり) 新着の画像を調べ終えた
     _ng_image_md5_ready   = Signal(str, str, str)  # (img_url, md5, dhash) 取得完了→ダイアログ表示
     _img_refetched        = Signal(str, str, bool)  # (本画像URL, 今のsrc, 取れたか) BG→UI
     img_list_updated      = Signal(list)        # 更新後の img_list → 画像タブに反映
@@ -8428,6 +8431,12 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._ng_dirty        = False  # NG設定変更で全再描画を保留（非可視タブ用）。
                                         # 差分追記(_pending_frags)ではなく、モデルからの
                                         # 完全再生成が必要なため _pending_redraw とは別扱い。
+        self._ng_img_nos: set = set()  # 後からNG画像に当たったと分かり、まだ画面に反映していないレス
+        self._ng_img_seen: set = set() # 調べ終えた画像（隠していた新着の画像を出す）
+        self._ng_img_timer = QTimer(self)   # 続けて届いた分を1回にまとめる
+        self._ng_img_timer.setSingleShot(True)
+        self._ng_img_timer.setInterval(120)
+        self._ng_img_timer.timeout.connect(self._flush_ng_images)
         self._displayed_res_count = 0  # DOMに実際に反映済みのレス数（ステータスの先出し防止用）
         self._pending_frags: list = []  # 非表示中(返信モード)にARが生成した新着フラグメント。
                                         # アクティブ化時にフルリロードせずDOM追記して
@@ -8643,6 +8652,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         self._bridge.gal_save_close_changed.connect(self._on_gal_save_close_changed)
         self._ng_image_apply.connect(self._apply_ng_image_dom)
         self._ng_image_md5_ready.connect(self._on_ng_image_md5_ready)
+        self._ng_image_checked.connect(self._on_ng_image_checked)
         self._img_refetched.connect(self._on_img_refetched)
         self._bulk_save_msg.connect(self._on_bulk_save_msg)
 
@@ -10036,6 +10046,152 @@ class ThreadView(_MouseGestureMixin, QWidget):
             lambda y: self._redraw_ng_impl(int(y) if y else 0)
         )
 
+    # ── 後から届いた画像のNG（要望4043） ─────────────────────────────────
+    def check_new_images(self, res_list, sure_only: bool = False) -> str:
+        """画像をすぐ取り寄せて、NG画像かを裏で調べる。返り値は新着の追記と一緒に流すJS。
+
+        NG画像（MD5・似ている画像）は元の画像が手元に無いと判定できない。新着を足す
+        時にはまだ届いていないので素通しになり、後でスレを描き直すまで出たままだった。
+        調べ終わるまで、その画像だけを隠しておく（JSの分。長くても4秒）。
+
+        先読みを切っている時は通信を増やさないよう、ファイルサイズがNG画像と
+        ぴったり同じ物だけを取り寄せる。"""
+        if self._is_log or self._is_dead or self._thread is None:
+            return ""
+        if not getattr(self._settings, "prefetch_open_thread_images", True):
+            sure_only = True
+        ng = self._settings.ng_filter
+        urls = ng.images_to_check(res_list, sure_only)
+        if not urls:
+            return ""
+        _ref = _wr.ref(self)
+
+        def _done(url):
+            hit = ng.check_saved_image(url)
+            v = _ref()
+            if v is not None and not app_is_shutting_down():
+                try:
+                    v._ng_image_checked.emit(url, hit)
+                except RuntimeError:
+                    pass            # タブが閉じられた
+        self._fetcher.fetch_images_soon(urls, _done, group=self._thread.url or "")
+        _set = set(urls)
+        nos = [r.no for r in res_list if r.image_url in _set]
+        return (f"{nos}.forEach(function(n){{var e=document.getElementById('r'+n);"
+                "if(e)e.classList.add('ng-wait');});")
+
+    def _on_ng_image_checked(self, url: str, hit: bool):
+        self._ng_img_seen.add(url)
+        if hit:
+            self.apply_ng_images({url})
+        elif not self._ng_img_timer.isActive():
+            self._ng_img_timer.start()
+
+    def apply_ng_images(self, urls):
+        """NG・逆NGに当たったと後から分かった画像を、このスレの表示に反映する。
+        見えていない・読み込み中の時は控えて、開いた時・読み終わりに反映する。"""
+        th = self._thread
+        if th is None:
+            return
+        nos = {r.no for r in list(th.res_list[1:])
+               if r.image_url in urls and not r.is_deleted}
+        if not nos:
+            return
+        self._ng_img_nos |= nos
+        self._last_html_dirty = True
+        if not self._ng_img_timer.isActive():
+            self._ng_img_timer.start()
+
+    def _flush_ng_images(self):
+        """控えておいたNG画像のレスを、ページを読み込み直さずに書き換える"""
+        if (self._thread is None or not self.isVisible()
+                or not getattr(self, "_thread_page_live", False)):
+            return
+        import json as _json
+        from futaba2b_html import render_res
+        nos, self._ng_img_nos = self._ng_img_nos, set()
+        seen, self._ng_img_seen = self._ng_img_seen, set()
+        th = self._thread
+        if nos:
+            print(f"[NG画像] No.{th.no} 後から届いた画像がNG・逆NGに当たった: {len(nos)}レス")
+            mode = self._view_mode_now()
+            if mode in ("image", "quote"):
+                _render = (self._render_image_mode_with_scroll if mode == "image"
+                           else self._render_quote_mode_with_scroll)
+                _safe_run_js(self._view, "window.scrollY",
+                             lambda y: _render(int(y) if y else 0))
+                nos = set()
+        id_counts: dict = {}
+        if nos:
+            for r in th.res_list:
+                if r.id_str:
+                    id_counts[r.id_str] = id_counts.get(r.id_str, 0) + 1
+        _idx = {e.get("url"): i for i, e in enumerate(self._img_list or [])} if nos else {}
+        _url = th.url or ""
+        patches = []
+        for r in th.res_list:
+            if r.no not in nos:
+                continue
+            # 画像の番号（画像タブで開く位置）が変わらないよう、同じ位置から作る
+            _imgs = list((self._img_list or [])[:_idx.get(r.image_url, 0)])
+            patches.append([r.no, render_res(
+                r, False, _imgs,
+                uploaders=getattr(self._settings, "uploader_links", []),
+                ng_filter=self._settings.ng_filter, ng_settings=self._settings,
+                hidden_nos=set(self._settings.ng_hidden_res_nos.get(_url, [])),
+                id_counts=id_counts, has_name_field=self._has_name_field(th),
+                my_nos=self._get_my_nos(th),
+                id_warn_count=getattr(self._settings, "id_warn_count", 5),
+                del_nos=set(self._settings.del_res_nos.get(_url, [])),
+                ng_reveal=not self._ng_enabled).strip()])
+        shown = [r.no for r in th.res_list if r.image_url in seen and r.no not in nos]
+        if not patches and not shown:
+            return
+        _safe_run_js(self._view, "(function(){var n=0;"
+            + _json.dumps(patches, ensure_ascii=False) + ".forEach(function(p){"
+            "var el=document.getElementById('r'+p[0]);if(!el)return;"
+            "var t=document.createElement('div');t.innerHTML=p[1];"
+            "var ne=t.firstElementChild;if(!ne)return;"
+            # もう読んだレスの新着の印は戻さない
+            "if(!el.classList.contains('new-res'))ne.classList.remove('new-res');"
+            "el.parentNode.replaceChild(ne,el);n++;});"
+            + _json.dumps(shown) + ".forEach(function(no){"
+            "var el=document.getElementById('r'+no);if(el)el.classList.remove('ng-wait');});"
+            + "if(n){" + self._REHOOK_JS + "}})();")
+        if patches and self._img_list:
+            _flst, _ = self._filter_img_list_for_tab(self._img_list, "")
+            self.img_list_updated.emit(_flst)
+
+    # レスを書き換えた後に、▼・自分への返信の橙帯・引用のポップアップを付け直す
+    _REHOOK_JS = (
+        "if(typeof _rebuildQuoteIndicators==='function')_rebuildQuoteIndicators();"
+        "if(typeof window._hookPopupC==='function')window._hookPopupC(document);"
+        "if(typeof window._hookPopupQuoteInd==='function')window._hookPopupQuoteInd(document);"
+        "else if(typeof _rehookQuoteIndicators==='function')_rehookQuoteIndicators();")
+
+    def mark_own_res(self, no: int):
+        """投稿した自分のレスに青帯を付ける（もう画面に出ている時だけ）。
+
+        投稿の結果を受け取る前に自動更新がそのレスを拾うと、自分のレスと分からない
+        まま足される。その後の更新は新着だけを足すので、青帯も、そのレスへの返信の
+        橙帯も、スレを描き直すまで付かなかった。"""
+        th = self._thread
+        r = next((x for x in th.res_list if x.no == no), None) if (th and no) else None
+        if r is None:
+            return
+        r.is_new = False
+        self._last_html_dirty = True
+        if no not in self._get_my_nos(th):
+            return                  # 青帯の設定が切
+        if not self.isVisible() or not getattr(self, "_thread_page_live", False):
+            self._ng_dirty = True   # 開いた時に描き直す
+            return
+        _safe_run_js(self._view,
+            f"(function(){{var e=document.getElementById('r{int(no)}');"
+            "if(!e||e.classList.contains('self-res'))return;"
+            "e.classList.remove('new-res');e.classList.add('self-res');"
+            + self._REHOOK_JS + "})();")
+
     def _consume_ng_dirty(self) -> bool:
         """NG再描画保留フラグを消化する。アクティブ化時に呼ぶ。
         - フラグ立ちなし → False
@@ -10050,6 +10206,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # 非可視中の差分フラグメント/フル再描画保留は全て飲み込まれるため破棄。
         self._pending_frags = []
         self._pending_redraw = False
+        self._ng_img_nos = set()
         if self._thread is None:
             return False
         self._redraw_why = 'タブへ戻ったのでNGを反映'
@@ -10320,6 +10477,9 @@ class ThreadView(_MouseGestureMixin, QWidget):
         _ng   = self._settings.ng_filter
         _ng_reveal = not self._ng_enabled
         self._notify_reverse_ng_images(thread, _ng)
+        if thread is self._thread:
+            # サイズがNG画像と同じ物は、先読みの順番を待たずに調べる
+            self.check_new_images(thread.res_list, sure_only=True)
         # 手動NG登録レスNo。緑帯/非表示判定に常に必要なので常時フルで渡し、
         # 表示/非表示の切替は ng_reveal 側で行う（NG解除時は隠さず緑帯のみ）。
         _thread_url = thread.url or ""
@@ -10616,7 +10776,8 @@ class ThreadView(_MouseGestureMixin, QWidget):
 
         # JSON配列として渡す（エスケープ込み）
         frags_json = json.dumps(fragments, ensure_ascii=False)
-        js = f"appendNewReplies({frags_json});" + self._expiry_sync_js(thread)
+        js = (f"appendNewReplies({frags_json});" + self._expiry_sync_js(thread)
+              + self.check_new_images(new_res))
         self._run_reply_append_js(js)
 
         # 新着の追記と同じタイミングで、消えたレスも書き換える
@@ -12351,6 +12512,7 @@ class ThreadView(_MouseGestureMixin, QWidget):
         # （user.css で色を変えていても、次の読み込み直しで白くならない）
         sync_page_bg_from_body(self._view, self._settings)
         self._flush_pending_frags()
+        self._flush_ng_images()
         self._flush_pending_sodane()   # 読み込み中・裏にいる間に届いたそうだね数（新着の後に）
         # 板設定を変えた後に返信モードへ戻ると、生成済みHTML(_last_html)に
         # 焼かれた古いぼかし設定のまま表示されるため、読込完了時に合わせ直す
@@ -18844,6 +19006,9 @@ class AutoRefreshManager(QObject):
             # （モード切替・タブ再表示・ログ保存）で _rebuild_last_html により遅延生成する。
             view._last_html_dirty = True
 
+            # 新着の画像をNG画像か調べる（調べ終わるまで隠すJSは、下の追記と一緒に流す）
+            _wait_js = view.check_new_images(new_res)
+
             # 現在の表示モードを確認
             _checked = view._mode_grp.checkedButton() if hasattr(view, '_mode_grp') else None
             _cur_mode = _checked.property("mode") if _checked else ""
@@ -18886,7 +19051,8 @@ class AutoRefreshManager(QObject):
                 elif fragments:
                     frags_json = json.dumps(fragments, ensure_ascii=False)
                     view._run_reply_append_js(
-                        f"appendNewReplies({frags_json});" + view._expiry_sync_js(thread))
+                        f"appendNewReplies({frags_json});" + view._expiry_sync_js(thread)
+                        + _wait_js)
                 else:
                     view._view.page().runJavaScript(
                         "appendNewReplies([]);" + view._expiry_sync_js(thread))

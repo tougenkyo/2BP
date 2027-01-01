@@ -122,7 +122,9 @@ body {
 /* ─ 新着の目印: 控えめ（塗りをやめて細い線と淡い色だけにする）─
    レス左の帯は太さを変えず色だけ淡くする（太さを変えると新着になった
    瞬間に本文の位置がずれる）。 */
-body.nr-plain .res.reply.new-res { border-left-color: var(--new-res-soft); }
+/* 自分への返信(to-self-res)は除く。除かないと、新着の間だけ返信の橙帯が消され、
+   次の更新で新着でなくなってから出る（要望4043） */
+body.nr-plain .res.reply.new-res:not(.to-self-res) { border-left-color: var(--new-res-soft); }
 body.nr-plain .new-res-divider {
     border-top: 1px dashed var(--new-res-soft);
     border-bottom: none;
@@ -133,7 +135,7 @@ body.nr-plain .new-res-divider {
     margin: 3px 0 1px 0;
 }
 /* ─ 新着の目印: 表示しない ─ */
-body.nr-off .res.reply.new-res { border-left: none; }
+body.nr-off .res.reply.new-res:not(.to-self-res) { border-left: none; }
 body.nr-off .new-res-divider   { display: none; }
 
 /* ─ 表示モード (一覧/画像/引用) ─ */
@@ -455,6 +457,13 @@ body.op-no-id .post-id.post-id-warn {
     opacity: 1 !important;
     filter: none !important;
 }
+/* ─ NG画像か調べている間の新着の画像 ─
+   調べ終わると外す。取れない・遅い時も4秒で必ず出す（JSに頼らない） */
+.res.ng-wait .thumb img {
+    visibility: hidden;
+    animation: _ngwait 0s linear 4s forwards;
+}
+@keyframes _ngwait { to { visibility: visible; } }
 /* ─ 逆NG画像（ピックアップ）: 隠さず目立たせる ─
    カタログの逆NGエントリ(.entry.reverse-ng)と同じ紫系で揃える。
    ぼかしの対象からも外す（拾いたい画像を伏せないため）。 */

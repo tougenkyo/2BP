@@ -339,12 +339,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         # 類似画像NG: 見た目のハッシュは裏のスレッドで作るので、出来上がったら
-        # 当たった画像のあるスレだけを描き直して反映させる（初回だけ少し遅れて効く）
-        self._dhash_redraw_at: float = 0.0
-        self._dhash_hits: set = set()       # 当たったが、まだ描き直していない画像
-        self._dhash_timer = QTimer(self)
-        self._dhash_timer.setSingleShot(True)
-        self._dhash_timer.timeout.connect(self._flush_dhash_hits)
+        # 当たった画像のあるレスだけを書き換えて反映させる（初回だけ少し遅れて効く）
         try:
             self._settings.ng_filter.dhash_batch_done = (
                 lambda hits: self._main_thread_call.emit(
@@ -352,6 +347,8 @@ class MainWindow(QMainWindow):
             # カタログのスレ画（サムネ）はディスクに落ちていないので、
             # 類似画像NGの判定に要るぶんだけ裏で取りに行けるようにする
             self._settings.ng_filter.fetch_bytes = self._fetcher.fetch_image_bytes
+            # スレの元の画像（先読みなど）が届いたら、その場（裏）でNG画像か調べる
+            self._fetcher.image_saved = self._check_saved_image
         except Exception as e:
             print(f"[類似画像] 通知の接続に失敗: {e}")
         # カタログアイコンキャッシュ
@@ -4034,6 +4031,7 @@ class MainWindow(QMainWindow):
                     # 投稿後スクロール設定がONなら、更新完了後に最下部へ送るフラグを立てる
                     if getattr(self._settings, "scroll_after_post", True):
                         w._scroll_bottom_after_update = True
+                    w.mark_own_res(new_no)
                     w.reload_thread()
                     return
 
@@ -6567,9 +6565,8 @@ class MainWindow(QMainWindow):
         self._settings.save()
         self._redraw_all_threads_with_ng()
 
-    def _redraw_all_threads_with_ng(self, only_images=None, why: str = ""):
+    def _redraw_all_threads_with_ng(self):
         """開いているThreadViewにNG再描画をディスパッチする。
-        only_images（画像URLの集合）を渡すと、その画像のあるスレだけにする。
         - 可視タブ（現在アクティブ板の現在タブ）だけ即再描画
         - 非可視タブは _ng_dirty=True を立て、アクティブ化時に消化
         （v0.9.235以前は全タブ同期でフル再描画→WebEngineロード連鎖でGUIが固まる
@@ -6588,15 +6585,9 @@ class MainWindow(QMainWindow):
                 w = pane._tabs.widget(j)
                 if not (isinstance(w, ThreadView) and hasattr(w, 'redraw_with_ng')):
                     continue
-                if only_images is not None and not any(
-                        r.image_url in only_images
-                        for r in list(getattr(w._thread, "res_list", None) or [])):
-                    continue
                 if w is active_thread_view:
                     # 見えているタブは即再描画
                     w._pending_frags = []   # 差分追記はNG起因の全再描画に飲まれるため破棄
-                    if why:
-                        w._redraw_why = why
                     w.redraw_with_ng()
                 else:
                     # 非可視タブはフラグを立てるだけ。アクティブ化時に _consume_ng_dirty
@@ -6605,38 +6596,29 @@ class MainWindow(QMainWindow):
                     w._ng_dirty = True
 
     def _on_dhash_batch_done(self, hits=()):
-        """類似画像NG用のハッシュが一段落した → 当たった画像のあるスレだけ描き直す。
+        """類似画像NG用のハッシュが一段落した → 当たった画像のあるレスだけ書き換える。
 
         hits は新しく調べた画像のうちNG・逆NGに当たった物。当たらなかった画像は
         見え方が変わらないので何もしない。以前は何を調べた時も見ているスレを
         描き直していたため、カタログに新しいスレが増えるたび（サムネを調べるたび）に
-        スレが読み込み直されていた（要望4041）。
-        続けて当たっても描き直しが連発しないよう2秒の間隔を空ける。"""
-        self._dhash_hits.update(hits or ())
+        スレが読み込み直されていた（要望4041）。"""
+        self._apply_ng_images(hits)
         # 見ているスレの画像で、描いた後に届いた物を調べる
         pane = self._outer_tabs.currentWidget()
         if isinstance(pane, BoardPane):
             self.queue_thread_dhash(pane._tabs.currentWidget())
-        if not self._dhash_hits or self._dhash_timer.isActive():
-            return
-        import time as _t
-        _wait = 2.0 - (_t.monotonic() - self._dhash_redraw_at)
-        if _wait > 0:
-            self._dhash_timer.start(int(_wait * 1000) + 1)
-        else:
-            self._flush_dhash_hits()
 
-    def _flush_dhash_hits(self):
-        """当たった画像のあるスレを描き直す"""
-        import time as _t
-        _hits, self._dhash_hits = self._dhash_hits, set()
-        if not _hits:
+    def _check_saved_image(self, url: str):
+        """元の画像が控えに届いた（裏のスレッド）→ NG・逆NGに当たれば画面に反映する"""
+        if self._settings.ng_filter.check_saved_image(url):
+            self._main_thread_call.emit(lambda u=url: self._apply_ng_images({u}))
+
+    def _apply_ng_images(self, urls):
+        """後から当たりと分かった画像を、その画像のある開いているスレに反映する"""
+        if not urls:
             return
-        self._dhash_redraw_at = _t.monotonic()
-        try:
-            self._redraw_all_threads_with_ng(_hits, "似ている画像のNG")
-        except Exception as e:
-            print(f"[類似画像] 再描画に失敗: {e}")
+        for w in self._all_thread_views():
+            w.apply_ng_images(urls)
 
     def queue_thread_dhash(self, view):
         """スレの画像のうち、まだ「似ている画像」のNGで調べていない物を裏で調べる"""
@@ -7754,7 +7736,7 @@ class MainWindow(QMainWindow):
             # 破棄中のビューを触らせない。計算済みハッシュは書き出しておく
             _nf = self._settings.ng_filter
             _nf.dhash_batch_done = None
-            self._dhash_timer.stop()
+            self._fetcher.image_saved = None
             _nf.fetch_bytes = None       # 終了中に取りに行かせない
             _nf.stop_dhash_worker()
             _nf.save_dhash_memo()

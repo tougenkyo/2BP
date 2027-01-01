@@ -611,6 +611,8 @@ class FutabaFetcher:
         self._prefetch_seen: set[str] = set()   # 先読み済み/投入済みURL（重複投入防止）
         self._prefetch_pool = None              # 本画像先読み用の小プール（遅延生成）
         self._prefetch_cancel: dict = {}        # group(スレURL)→Event（タブ閉じ時の一括中断）
+        self._soon_pool = None                  # 新着の画像をNGで調べるための小プール（遅延生成）
+        self.image_saved = None                 # 元の画像を控えに置いた直後に呼ぶ（裏のスレッドから url）
         import threading as _threading
         # いまディスクへ取り込み中の元の画像（url→Event）。先読みと画面の表示が
         # 同じ画像を同時に取りに行かないよう、後から来た方は終わるのを待つ
@@ -3352,14 +3354,7 @@ class FutabaFetcher:
         # 投入済みセットが肥大化しすぎたらクリア（長時間運用の保険）
         if len(self._prefetch_seen) > 20000:
             self._prefetch_seen.clear()
-        # グループのキャンセルトークン（イベント）。既存が無い/既にセット済み
-        # （前回キャンセル済み）なら作り直して新規バッチを有効化する。
-        ev = None
-        if group:
-            ev = self._prefetch_cancel.get(group)
-            if ev is None or ev.is_set():
-                ev = threading.Event()
-                self._prefetch_cancel[group] = ev
+        ev = self._prefetch_token(group)
         pool = self._get_prefetch_pool()
         for url in urls:
             if not url or url in self._prefetch_seen or url in self._img_cache:
@@ -3369,6 +3364,43 @@ class FutabaFetcher:
                 pool.submit(self._prefetch_one, url, ev)
             except Exception:
                 pass
+
+    def _prefetch_token(self, group: str):
+        """グループのキャンセルトークン（イベント）。既存が無い/既にセット済み
+        （前回キャンセル済み）なら作り直して新規バッチを有効化する。"""
+        if not group:
+            return None
+        ev = self._prefetch_cancel.get(group)
+        if ev is None or ev.is_set():
+            ev = threading.Event()
+            self._prefetch_cancel[group] = ev
+        return ev
+
+    def fetch_images_soon(self, urls, done, group: str = "") -> None:
+        """元の画像を先読みの列を待たずに控えへ置き、1枚ごとに done(url) を呼ぶ。
+
+        新着の画像がNG画像かを調べるのに使う。先読みは1枚ずつ間隔を空けるので、
+        開いたばかりのスレでは新着の番が何分も後になる。done は取れなかった時も
+        呼ぶ（裏のスレッドから）。中断は先読みと同じ cancel_prefetch(group)。"""
+        if not urls:
+            return
+        ev = self._prefetch_token(group)
+        if self._soon_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._soon_pool = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="imgsoon")
+
+        def _one(url):
+            if ev is not None and ev.is_set():
+                return
+            self.ensure_image_on_disk(url, ev)
+            if ev is None or not ev.is_set():
+                done(url)
+        for url in urls:
+            try:
+                self._soon_pool.submit(_one, url)
+            except RuntimeError:
+                return          # 終了中
 
     def cancel_prefetch(self, group: str) -> None:
         """指定グループ（スレURL等）の先読みを中断する。
@@ -3391,9 +3423,11 @@ class FutabaFetcher:
             except Exception:
                 pass
         self._prefetch_cancel.clear()
-        pool = self._prefetch_pool
-        self._prefetch_pool = None
-        if pool is not None:
+        pools = (self._prefetch_pool, self._soon_pool)
+        self._prefetch_pool = self._soon_pool = None
+        for pool in pools:
+            if pool is None:
+                continue
             try:
                 pool.shutdown(wait=False, cancel_futures=True)
             except TypeError:   # Python 3.8 以前は cancel_futures 未対応
@@ -3514,6 +3548,12 @@ class FutabaFetcher:
                 except OSError: pass
                 return None
             tmp.replace(p)   # 完了後にアトミックに本パスへ
+            cb = self.image_saved
+            if cb is not None:
+                try:
+                    cb(url)
+                except Exception as e:
+                    print(f"[NG画像] 届いた画像を調べられませんでした: {e}")
             return "got"
         except Exception:
             if tmp is not None:
